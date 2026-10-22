@@ -52,6 +52,16 @@ class FlutterWindow : public Win32Window {
   // 一次；[reason] 只是写进日志，用来分辨是哪条消息触发的。
   void CoverVirtualScreen(HWND hwnd, const char* reason);
 
+  // 把 DPI 变化转发给 Flutter 的视图窗口（embedder 的 FLUTTERVIEW）。
+  //
+  // 磁贴窗口是那个视图窗口的父（SetChildContent 里的 SetParent），
+  // 而 Windows 规定 DPI 预告消息由父窗口转发给孩子。embedder 靠这条
+  // 消息刷新它内部的 current_dpi_，Flutter 的 devicePixelRatio 才有新值。
+  //
+  // 不转发的话：Flutter 的 dpr 永远停在旧值 → Dart 侧按旧 dpr 换算卡片
+  // 位置 → 算错还存盘固化 → 「一切换显示器卡片就乱飞」。
+  void ForwardDpiChangedToFlutterView(HWND hwnd, WPARAM wparam, LPARAM lparam);
+
   // The project to run.
   flutter::DartProject project_;
 

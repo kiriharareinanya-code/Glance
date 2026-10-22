@@ -18,8 +18,25 @@
 /// 锚在**屏**上而不是锚在窗口原点上，才是稳的。
 library;
 
-/// 一块显示器：设备名 + 虚拟屏物理像素矩形。
-typedef MonitorRect = ({String id, int x, int y, int w, int h});
+/// 一块显示器：稳定标识 + 虚拟屏物理像素矩形。
+///
+/// [id] 是**稳定标识**（EDID 派生的 DeviceID，如
+/// `MONITOR\SKG27AA\{...}\0008`），跟着物理屏走。
+/// 不能用 `\.\DISPLAY1` 这种名字——那是 Windows 的**枚举序号**，
+/// 插拔显示器、接虚拟屏、改显示设置都会让 Windows 重新编号，
+/// 于是同一个名字可能指向另一块物理屏。卡片锚在名字上就认错家，
+/// 表现就是"切一下显示器卡片就乱飞"。
+///
+/// [devName] 是那个枚举名（`\.\DISPLAY1`），只用于兼容老配置：
+/// 老版本存的是它，升级后要能把老存档认出来。
+typedef MonitorRect = ({
+  String id,
+  String devName,
+  int x,
+  int y,
+  int w,
+  int h,
+});
 
 /// 包含点 (x, y) 的那块屏；点不在任何屏上（比如落在屏与屏之间的空隙）返回 null。
 MonitorRect? monitorAt(List<MonitorRect> monitors, double x, double y) {
@@ -29,11 +46,18 @@ MonitorRect? monitorAt(List<MonitorRect> monitors, double x, double y) {
   return null;
 }
 
-/// 按设备名找屏。id 为 null（老数据没记过家）或那块屏已经被拔掉时返回 null。
+/// 按标识找屏。id 为 null（老数据没记过家）或那块屏已经被拔掉时返回 null。
+///
+/// 认不出来时按 [MonitorRect.devName] 再试一次：老配置存的是
+/// `\.\DISPLAY1` 这种枚举名，升级后 native 报的是稳定标识，
+/// 直接按 id 匹配会全部落空 → 卡片被当成"家没了"而乱迁移。
 MonitorRect? monitorById(List<MonitorRect> monitors, String? id) {
-  if (id == null) return null;
+  if (id == null || id.isEmpty) return null;
   for (final m in monitors) {
     if (m.id == id) return m;
+  }
+  for (final m in monitors) {
+    if (m.devName == id) return m;
   }
   return null;
 }
@@ -96,3 +120,47 @@ double anchoredTopLeft({
 /// 用 == 的话每次启动都会判定成"要重摆"，于是每次启动都存一次盘、日志里天天
 /// 有一行"卡片已重摆"——真出问题时反而看不出来。
 const double kAnchorEpsilon = 0.5;
+
+/// 判定「两套坐标系是否已经同步」，也就是能不能安全地换算卡片位置。
+///
+/// 这是「一切换显示器卡片就乱飞」的护栏，必须能单独测。
+///
+/// 两套坐标系：
+///   - **Flutter 侧**：`MediaQuery.devicePixelRatio` + 逻辑尺寸。
+///     embedder 自己维护，改分辨率/缩放的那一刻要等它处理完消息才更新。
+///   - **Windows 侧**：窗口的 DPI + 物理矩形。Windows 那边是**立即**生效的。
+///
+/// 两者会**差一拍**：Windows 已经变了，Flutter 还没跟上。
+/// 这时候按任一边去换算，另一边对不上 → 卡片落到错的地方，
+/// 而且这一轮的结果会被存盘固化，之后再也回不去。
+///
+/// 所以口径必须统一：对不上就**放弃这一轮**，等 [didChangeMetrics] 到了再来。
+///
+/// 返回 true 表示可以换算。
+bool coordsInSync({
+  required double mediaDpr,
+  required int nativeDpi,
+  required double mediaWidth,
+  required double mediaHeight,
+  required int windowW,
+  required int windowH,
+}) {
+  // dpr 对不上：Flutter 还没跟上。
+  //
+  // 这一条在实践中很少触发（两边都取显示器 DPI，同源），但保留着当保险：
+  // 万一哪天 Windows 在"改缩放"和"改分辨率"之间给出不同的中间态，
+  // 这里就是拦住"用错 dpr 换算并把结果存盘"的那道闸。
+  if (((nativeDpi / 96.0) - mediaDpr).abs() > 0.01) return false;
+  // 窗口尺寸对不上：Flutter 还没按新尺寸重画。
+  //
+  // **这条才是常态触发的那道闸**。Windows 改完显示模式后窗口矩形立刻
+  // 就变了，而 Flutter 的布局要等下一帧才跟上，中间那几十毫秒里
+  // MediaQuery 还是旧尺寸。这时候换算出来的位置是错的，而且会被存盘固化。
+  //
+  // MediaQuery 报的是逻辑尺寸，乘 dpr 才是物理尺寸。
+  final physW = mediaWidth * mediaDpr;
+  final physH = mediaHeight * mediaDpr;
+  if ((physW - windowW).abs() > 1.5) return false;
+  if ((physH - windowH).abs() > 1.5) return false;
+  return true;
+}

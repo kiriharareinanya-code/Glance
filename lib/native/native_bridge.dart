@@ -136,6 +136,7 @@ class NativeBridge {
       for (final m in list ?? const [])
         (
           id: '${m['id'] ?? ''}',
+          devName: '${m['devName'] ?? m['id'] ?? ''}',
           x: (m['x'] as num?)?.toInt() ?? 0,
           y: (m['y'] as num?)?.toInt() ?? 0,
           w: (m['w'] as num?)?.toInt() ?? 0,
@@ -190,9 +191,24 @@ class NativeBridge {
   }
 
   /// 窗口在虚拟屏幕中的物理像素范围。
-  static Future<({int x, int y, int w, int h})> getWindowRect() async {
+  /// 磁贴窗口在虚拟屏里的位置（物理像素）+ 它当前的 DPI。
+  ///
+  /// [dpi] 是 Windows 报给这个窗口的 DPI（`GetDpiForWindow`）。它跟 Flutter
+  /// 的 `MediaQuery.devicePixelRatio` 在显示器插拔/改缩放的那一刻会**差一拍**：
+  /// Windows 已经把新 DPI 应用到窗口上了，我们立刻读就是新值；而 embedder
+  /// 那边的度量要等它处理完消息才更新，此刻还是旧值。
+  ///
+  /// 所以这个 dpr 是「权威口径」——Dart 侧拿它跟 MediaQuery 里的对一下，
+  /// 不一致就说明 Flutter 还没跟上，这一轮不能拿它换算卡片位置。
+  static Future<({int x, int y, int w, int h, int dpi})> getWindowRect() async {
     final m = await _channel.invokeMapMethod<String, int>('getWindowRect');
-    return (x: m?['x'] ?? 0, y: m?['y'] ?? 0, w: m?['w'] ?? 0, h: m?['h'] ?? 0);
+    return (
+      x: m?['x'] ?? 0,
+      y: m?['y'] ?? 0,
+      w: m?['w'] ?? 0,
+      h: m?['h'] ?? 0,
+      dpi: m?['dpi'] ?? 96,
+    );
   }
 }
 

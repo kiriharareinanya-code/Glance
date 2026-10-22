@@ -43,7 +43,7 @@ class AppRoot extends StatefulWidget {
   State<AppRoot> createState() => AppRootState();
 }
 
-class AppRootState extends State<AppRoot> with TrayListener {
+class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObserver {
   /// 直接拿到桌面层，用于确定性地重推命中区
   final GlobalKey<DesktopSurfaceState> _surfaceKey = GlobalKey();
 
@@ -59,7 +59,24 @@ class AppRootState extends State<AppRoot> with TrayListener {
 
   /// 磁贴窗口在虚拟屏里的位置。显示器矩形是虚拟屏坐标、卡片是窗口内坐标，
   /// 两者换算就靠它。和 _lastMonitors 同时更新。
-  ({int x, int y, int w, int h})? _lastWindowRect;
+  ///
+  /// [dpi] 一并留着：卡片锚定时要用窗口的 DPI 换算，跟对账时用的是同一个口径。
+  ({int x, int y, int w, int h, int dpi})? _lastWindowRect;
+
+  /// 有一次显示器变化还没完成对账。
+  ///
+  /// 显示器插拔/改缩放时，Windows 和 Flutter 的度量不是同时更新的：
+  /// native 侧已经是新值，Flutter 侧还是旧值。这时候去换算卡片位置，
+  /// 算出来的结果是错的，而且会被存盘固化 —— 卡片就再也回不去了。
+  ///
+  /// 所以对不上就推迟，等 [didChangeMetrics] 到了再对账。
+  bool _pendingDisplaySync = false;
+
+  /// 兜底重试的次数上限。防止"推迟 → 重试 → 还是推迟"变成永动机。
+  int _displaySyncRetries = 0;
+
+  /// 本次推迟是否已经记过日志。避免重试期间把日志刷爆。
+  bool _deferredLogged = false;
 
   /// 上一次真正重抓过壁纸时的那组设置。见 [_loadWallpaper]。
   ({String material, int liveMs, double blur, bool autoColor, bool autoFg})?
@@ -71,6 +88,9 @@ class AppRootState extends State<AppRoot> with TrayListener {
     trayManager.addListener(this);
     // 显示器插拔：native 已重摆窗口，这里迁移卡片、刷壁纸
     NativeBridge.onDisplayChanged(_onDisplayChanged);
+    // Flutter 度量变化（dpr / 窗口尺寸）：这是"可以安全对账"的准确时刻。
+    // 之前靠固定延时去猜，猜早了就在旧 dpr 上换算位置，还把错的存了盘。
+    WidgetsBinding.instance.addObserver(this);
     // 深浅色：读系统主题，切换时卡片文字自动翻转
     initSystemTheme();
     _initTray();
@@ -84,6 +104,7 @@ class AppRootState extends State<AppRoot> with TrayListener {
   @override
   void dispose() {
     trayManager.removeListener(this);
+    WidgetsBinding.instance.removeObserver(this);
     // native 把回调存在 static 字段里，不清的话这个闭包会连着 _surfaceKey
     // 一起把已经 dispose 的 State 一直吊住（热重载时尤其明显）。
     NativeBridge.onDisplayChanged(null);
@@ -174,12 +195,21 @@ class AppRootState extends State<AppRoot> with TrayListener {
   ///
   /// 放好位置的每条路径都要调一次（加卡、拖拽落点、改尺寸），否则下次布局一变，
   /// 卡片会按**旧**的家被钉回去，看起来就是"自己跑了"。
+  ///
+  /// 这里写下的 relX/relY 是**永久锚点**（存盘、不可逆），所以换算必须用
+  /// 跟对账完全一致的口径：dpr 用 [_authoritativeDpr]，窗口原点用
+  /// [_lastWindowRect]。两边只要有一个是旧的，算出来的锚点就永久错了。
   void anchorCard(WidgetCard c) {
     final wr = _lastWindowRect;
     if (!mounted || _lastMonitors.isEmpty || wr == null) return;
     final s = widget.state.settings;
     final size = c.pxSize(s.gridCell, s.gridGap);
-    final dpr = MediaQuery.of(context).devicePixelRatio;
+    final dpr = _authoritativeDpr;
+    if (dpr == null) {
+      // 坐标系还没同步，这时候写下的锚点是错的，宁可不写。
+      // 之后对账成功时会用正确的口径重新认领一遍。
+      return;
+    }
     final home = homeOf(
       _lastMonitors,
       physicalCenter(wr.x.toDouble(), c.x, size.w, dpr),
@@ -187,6 +217,21 @@ class AppRootState extends State<AppRoot> with TrayListener {
     );
     if (home == null) return;
     c.anchorTo(monitorId: home.id, relX: home.relX, relY: home.relY);
+  }
+
+  /// 当前该用的 dpr：Windows 已生效、Flutter 也已跟上的那个。
+  ///
+  /// 拿不到（度量还没同步）时返回 null —— 调用方必须**放弃**这次换算，
+  /// 而不是退而求其次用 MediaQuery 的值：那个值在这一刻可能是旧的，
+  /// 算出来的位置会错，而错的位置会被存盘固化。
+  double? get _authoritativeDpr {
+    final wr = _lastWindowRect;
+    if (wr == null || !mounted) return null;
+    final mediaDpr = MediaQuery.of(context).devicePixelRatio;
+    final nativeDpr = wr.dpi / 96.0;
+    // 两边对不上 = Flutter 还没跟上，这会儿换算必错。
+    if ((nativeDpr - mediaDpr).abs() > 0.01) return null;
+    return nativeDpr;
   }
 
   /// 面板里改过东西（尺寸、网格）之后，把所有卡片的家刷新一遍。
@@ -198,11 +243,60 @@ class AppRootState extends State<AppRoot> with TrayListener {
 
   /// 显示器插拔后：native 已把磁贴窗口重摆到新虚拟屏，这里等 Flutter 把
   /// 新尺寸画出来，再迁移卡片、刷壁纸。
-  Future<void> _onDisplayChanged() async {
-    await Future<void>.delayed(const Duration(milliseconds: 120));
+  ///
+  /// 等待方式不是"睡固定时间"，而是**等 Flutter 自己的度量更新完**：
+  /// `didChangeMetrics` 在 devicePixelRatio / 窗口尺寸变化时会触发，
+  /// 那才是"Flutter 已经知道新布局了"的准确时刻。
+  /// 之前靠 `Future.delayed(120ms)` 猜时间，猜早了就在旧 dpr 上换算位置，
+  /// 换算错的还会存盘固化 —— 这就是「一切换显示器卡片就乱飞」的根因。
+  void _onDisplayChanged() {
     if (!mounted) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncCardsWithDisplays());
+    _pendingDisplaySync = true;
+    // 先立刻试一次：如果度量已经是最新的（纯分辨率变化、缩放没变），
+    // 这一轮就能直接完成，不必等下一帧。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _syncCardsWithDisplays();
+    });
     WidgetsBinding.instance.scheduleFrame();
+    // 兜底：万一 didChangeMetrics 因为各种原因不再触发，对账不能就这么丢掉。
+    _scheduleDisplaySyncRetry();
+  }
+
+  @override
+  void didChangeMetrics() {
+    // Flutter 的度量变了（dpr 或窗口尺寸）。这才是可以安全对账的时刻。
+    super.didChangeMetrics();
+    if (!mounted) return;
+    _pendingDisplaySync = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _syncCardsWithDisplays();
+    });
+  }
+
+  /// 对账被推迟时的兜底重试。
+  ///
+  /// 推迟说明 Flutter 的度量还没跟上。这个时刻 `didChangeMetrics` 通常
+  /// 马上就会来，但"通常"不能当保证 —— 显示器插拔的路径上消息顺序本来
+  /// 就乱（实测 WM_DISPLAYCHANGE 和 WM_DPICHANGED 会连着来两轮）。
+  /// 所以额外排一个稍晚的重试：真对上了就收工，没对上就再排一次，
+  /// 有上限，别变成永动机。
+  void _scheduleDisplaySyncRetry() {
+    if (!_pendingDisplaySync) return;
+    if (_displaySyncRetries >= 20) {
+      Log.w('app',
+          '对账重试 20 次仍未成功，放弃这一轮。'
+          '卡片会停在旧位置等下次布局变化，但**不会**把可疑的位置存盘。');
+      return;
+    }
+    _displaySyncRetries++;
+    Future<void>.delayed(const Duration(milliseconds: 120)).then((_) {
+      if (!mounted || !_pendingDisplaySync) return;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _syncCardsWithDisplays();
+      });
+      WidgetsBinding.instance.scheduleFrame();
+      _scheduleDisplaySyncRetry();
+    });
   }
 
   /// 把卡片和当前的显示器布局对一次账。启动时和显示器插拔时都走这里。
@@ -225,9 +319,46 @@ class AppRootState extends State<AppRoot> with TrayListener {
       final vx = winRect.x.toDouble(), vy = winRect.y.toDouble();
       final bounds = MediaQuery.of(context).size;
 
-      // 【诊断】对账时把所有坐标系打出来。定位"改分辨率后卡片乱飞"用：
-      // MediaQuery 的 dpr/size 与 native 的窗口矩形/显示器矩形必须同步，
-      // 不同步就会按错误的比例换算位置，而且还会存盘固化下来。
+      // 【守卫】两套坐标系必须同步，否则绝不能换算位置。
+      //
+      // native 报的 dpi 是 Windows 已经生效的值；MediaQuery 的 dpr 是 Flutter
+      // embedder 自己维护的值。改分辨率/缩放的那一刻，两者会差一拍：
+      // Windows 那边已经变了，Flutter 这边还没跟上。
+      //
+      // 这时候如果照旧换算，会按错误的 dpr 把逻辑坐标转成物理坐标，
+      // 卡片落到别处 —— 而且这一轮的结果会被存盘固化，之后每次启动都错。
+      //
+      // 所以对不上就**放弃这一轮**，等 didChangeMetrics 到了再来。
+      // 判定逻辑在 core/monitor.dart 的 coordsInSync（有单测钉着）。
+      if (!coordsInSync(
+        mediaDpr: dpr,
+        nativeDpi: winRect.dpi,
+        mediaWidth: bounds.width,
+        mediaHeight: bounds.height,
+        windowW: winRect.w,
+        windowH: winRect.h,
+      )) {
+        // 只在**第一次**推迟时记一笔：重试期间会连续命中同一处，
+        // 每 100ms 打一条会把日志淹掉，真出问题反而看不见。
+        if (!_deferredLogged) {
+          _deferredLogged = true;
+          Log.i('app',
+              '对账推迟：坐标系不同步（MediaQuery dpr=$dpr '
+              '${bounds.width.toStringAsFixed(1)}x${bounds.height.toStringAsFixed(1)} '
+              'native dpi=${winRect.dpi} ${winRect.w}x${winRect.h}），'
+              '等 Flutter 度量更新后重来');
+        }
+        _pendingDisplaySync = true;
+        return;
+      }
+      _deferredLogged = false;
+      final nativeDpr = winRect.dpi / 96.0;
+      _pendingDisplaySync = false;
+      _displaySyncRetries = 0;
+      // 守卫过了：此刻两套坐标系同步。换算一律用权威 dpr，
+      // 跟 [anchorCard] 用的是同一个值，两边算出来的锚点才自洽。
+      final dprSync = nativeDpr;
+
       Log.i('app',
           '对账口径 dpr=$dpr MediaQuery=${bounds.width.toStringAsFixed(1)}x${bounds.height.toStringAsFixed(1)} '
           'winRect=$vx,$vy ${winRect.w}x${winRect.h} '
@@ -239,13 +370,20 @@ class AppRootState extends State<AppRoot> with TrayListener {
         final home = monitorById(monitors, c.monitorId);
 
         if (home != null) {
+          // 老配置迁移：卡片的家记的是 `\.\DISPLAY1` 这种枚举名，
+          // 现在 native 报的是稳定标识。这里把它升级成稳定标识，
+          // 免得以后每次都靠 devName 兜底匹配（枚举名会被重编号，
+          // 兜底匹配本身就不可靠）。
+          if (c.monitorId != home.id) {
+            c.anchorTo(monitorId: home.id, relX: c.relX ?? 0.5, relY: c.relY ?? 0.5);
+          }
           // 情况 1：家还在，按相对位置算出该在哪，对不上就钉回去
           final wantX = anchoredTopLeft(
             monitorOrigin: home.x.toDouble(),
             monitorSize: home.w.toDouble(),
             rel: c.relX ?? 0.5,
             windowOrigin: vx,
-            dpr: dpr,
+            dpr: dprSync,
             cardSize: size.w,
           );
           final wantY = anchoredTopLeft(
@@ -253,7 +391,7 @@ class AppRootState extends State<AppRoot> with TrayListener {
             monitorSize: home.h.toDouble(),
             rel: c.relY ?? 0.5,
             windowOrigin: vy,
-            dpr: dpr,
+            dpr: dprSync,
             cardSize: size.h,
           );
           if ((wantX - c.x).abs() > kAnchorEpsilon ||
@@ -264,8 +402,8 @@ class AppRootState extends State<AppRoot> with TrayListener {
           }
         } else {
           // 情况 2：家被拔了 —— 迁到最近那块屏，保持它在原屏里的相对位置
-          final physCX = physicalCenter(vx, c.x, size.w, dpr);
-          final physCY = physicalCenter(vy, c.y, size.h, dpr);
+          final physCX = physicalCenter(vx, c.x, size.w, dprSync);
+          final physCY = physicalCenter(vy, c.y, size.h, dprSync);
           final oldHome = monitorAt(_lastMonitors, physCX, physCY);
           if (oldHome != null &&
               !monitors.any((m) => m.id == oldHome.id)) {
@@ -277,7 +415,7 @@ class AppRootState extends State<AppRoot> with TrayListener {
                 monitorSize: target.w.toDouble(),
                 rel: (physCX - oldHome.x) / oldHome.w,
                 windowOrigin: vx,
-                dpr: dpr,
+                dpr: dprSync,
                 cardSize: size.w,
               );
               c.y = anchoredTopLeft(
@@ -285,7 +423,7 @@ class AppRootState extends State<AppRoot> with TrayListener {
                 monitorSize: target.h.toDouble(),
                 rel: (physCY - oldHome.y) / oldHome.h,
                 windowOrigin: vy,
-                dpr: dpr,
+                dpr: dprSync,
                 cardSize: size.h,
               );
               moved++;
@@ -307,8 +445,8 @@ class AppRootState extends State<AppRoot> with TrayListener {
         if (monitorById(monitors, c.monitorId) == null) {
           final h = homeOf(
             monitors,
-            physicalCenter(vx, c.x, size.w, dpr),
-            physicalCenter(vy, c.y, size.h, dpr),
+            physicalCenter(vx, c.x, size.w, dprSync),
+            physicalCenter(vy, c.y, size.h, dprSync),
           );
           if (h != null) {
             c.anchorTo(monitorId: h.id, relX: h.relX, relY: h.relY);

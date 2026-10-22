@@ -2,6 +2,9 @@
 
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
+// embedder 的公开 API：FlutterDesktopGetDpiForHWND 用的是 Flutter 内部
+// 同一套 DPI 口径，能跟 MediaQuery.devicePixelRatio 对得上。
+#include <flutter_windows.h>
 #include <dwmapi.h>
 #include <shellapi.h>  // ShellExecuteW（打开日志目录）
 #include <windowsx.h>  // GET_X_LPARAM / GET_Y_LPARAM
@@ -198,11 +201,22 @@ bool KeepAboveDesktopBand(HWND hwnd) {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != FALSE;
 }
 
+
+// Windows 的 WM_DPICHANGED_BEFOREPARENT。
+//
+// 数值写在 SDK 更新之后才有这个宏，所以自己定义一个。
+// 它是「父窗口先收到、再转给孩子」的那条 DPI 预告消息。
+constexpr UINT kWmDpiChangedBeforeParent = 0x02E2;
+
+
+
+
 // Dart 每次卡片位置变化时推下一批矩形；C++ 侧只负责存和查，不做业务判断。
 void HandleMethodCall(
     const flutter::MethodCall<flutter::EncodableValue>& call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
-    HWND hwnd) {
+    HWND hwnd,
+    HWND view_hwnd) {
   if (call.method_name() == "setRegion") {
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     if (!args) {
@@ -671,11 +685,43 @@ void HandleMethodCall(
   if (call.method_name() == "getWindowRect") {
     RECT rect{};
     ::GetWindowRect(hwnd, &rect);
+    // 一并把「Flutter 自己认为的 DPI」报出去，作为权威口径。
+    //
+    // 为什么必须报、而且必须用 embedder 的 API：
+    // Flutter 的 MediaQuery.devicePixelRatio 来自 embedder 内部的
+    // host_window.cc，用的是 FlutterDesktopGetDpiForHWND(view 窗口)。
+    // 我们若用 GetDpiForWindow(runner 窗口) 自己去量，量的是**另一个窗口**，
+    // 跨显示器时可能天然对不上。
+    //
+    // 更关键的是时序：改分辨率/缩放的那一刻，Windows 已经把新 DPI 应用到
+    // 窗口上了，我们立刻读就是新值；而 embedder 那边的度量要等它处理完
+    // 消息才更新，此刻还是旧值 —— 两者正好差一拍。
+    //
+    // Dart 侧拿这个 dpr 当权威口径，跟 MediaQuery 里的对一下：
+    // 不一致就说明 Flutter 还没跟上，这一轮绝不能拿它换算卡片位置
+    // （换算错了还会存盘固化下来，卡片就再也回不去了）。
+    // 权威 DPI = **Flutter 视图窗口**的 DPI。
+    //
+    // 为什么是视图窗口而不是磁贴窗口、也不是显示器：
+    // Flutter 的 MediaQuery.devicePixelRatio 来自 embedder 内部的
+    // current_dpi_，那个值是靠 WM_DPICHANGED_BEFOREPARENT 刷新的
+    // （见 engine 的 shell/platform/windows/flutter_window.cc:526），
+    // 刷新的那一刻 current_dpi_ = GetDpiForHWND(视图窗口)。
+    //
+    // 所以：视图窗口的 GetDpiForWindow 跟 embedder 的 current_dpi_
+    // **是同一个值**（前提是我们把 0x02E2 转发了，见
+    // ForwardDpiChangedToFlutterView）。用它当权威口径，
+    // Dart 侧拿它跟 MediaQuery 一比就知道 Flutter 跟上了没有。
+    //
+    // 取磁贴窗口的 DPI 不行（那是另一个窗口，跨屏时可能天然不同）；
+    // 取显示器的 DPI 也不行（它比 embedder 早变，差的就是那一拍）。
+    const UINT dpi = ::GetDpiForWindow(view_hwnd);
     flutter::EncodableMap out{
         {flutter::EncodableValue("x"), flutter::EncodableValue(static_cast<int32_t>(rect.left))},
         {flutter::EncodableValue("y"), flutter::EncodableValue(static_cast<int32_t>(rect.top))},
         {flutter::EncodableValue("w"), flutter::EncodableValue(static_cast<int32_t>(rect.right - rect.left))},
         {flutter::EncodableValue("h"), flutter::EncodableValue(static_cast<int32_t>(rect.bottom - rect.top))},
+        {flutter::EncodableValue("dpi"), flutter::EncodableValue(static_cast<int32_t>(dpi))},
     };
     result->Success(flutter::EncodableValue(out));
     return;
@@ -732,8 +778,30 @@ void HandleMethodCall(
       MONITORINFOEXW mi{};
       mi.cbSize = sizeof(mi);
       if (GetMonitorInfoW(mon, &mi)) {
+        // 稳定标识：\.\DISPLAY1 这种名字是**枚举序号**，不是设备身份。
+        //
+        // 插拔显示器、接远程控制的虚拟屏（这台机器上就挂着两个
+        // GameViewer Virtual Display Adapter）、或者改显示设置，都会让
+        // Windows 重新编号，于是"\.\DISPLAY1"可能变成另一块物理屏。
+        // 卡片锚在这个名字上，屏一变就认错家 —— 表现就是"切一下显示器
+        // 卡片就乱飞"。
+        //
+        // EnumDisplayDevices 拿到的 DeviceID 是 EDID 派生的（如
+        // MONITOR\SKG27AA\{4d36e96e-...}08），跟着**物理屏**走，
+        // 不会因为重编号而改变。拿不到就退回设备名（老行为，至少能跑）。
+        std::wstring stable_id;
+        DISPLAY_DEVICEW dd{};
+        dd.cb = sizeof(dd);
+        if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0)) {
+          stable_id = dd.DeviceID;
+        }
+        if (stable_id.empty()) {
+          stable_id = mi.szDevice;
+        }
         flutter::EncodableMap m{
             {flutter::EncodableValue("id"),
+             flutter::EncodableValue(Utf8FromUtf16(stable_id.c_str()))},
+            {flutter::EncodableValue("devName"),
              flutter::EncodableValue(Utf8FromUtf16(mi.szDevice))},
             {flutter::EncodableValue("x"),
              flutter::EncodableValue(static_cast<int32_t>(mi.rcMonitor.left))},
@@ -761,6 +829,54 @@ void HandleMethodCall(
 
 }  // namespace
 
+// 把 DPI 变化转发给 Flutter 的视图窗口。
+//
+// 磁贴窗口是 embedder 视图窗口的父（见 SetChildContent 里的 SetParent），
+// 而 Windows 规定 DPI 预告消息由父窗口转发给孩子。embedder 靠这条消息
+// 刷新它内部的 current_dpi_，Flutter 的 devicePixelRatio 才有新值。
+//
+// 用 SendMessage 同步转发：embedder 处理完我们才继续，
+// 顺序才可靠。PostMessage 是异步的，embedder 何时处理不受控，
+// 就会出现「Dart 已经开算了、Flutter 那边 dpr 还没更新」的错位。
+void FlutterWindow::ForwardDpiChangedToFlutterView(HWND hwnd,
+                                                     WPARAM wparam,
+                                                     LPARAM lparam) {
+  HWND child = ::GetWindow(hwnd, GW_CHILD);
+  if (!child) return;
+  // 【诊断】看这条转发到底送达没有，以及送达时视图窗口的 DPI 是多少。
+  // embedder 收到后会 current_dpi_ = GetDpiForHWND(自己的窗口)，
+  // 所以转发前后这个值要是变了，说明 embedder 那边真的更新了。
+  ::SendMessage(child, kWmDpiChangedBeforeParent, wparam, lparam);
+
+  // 光转发 0x02E2 还不够：embedder 收到后只是更新了内部的 current_dpi_，
+  // **并不会立刻把新 dpr 报给 Flutter**。它是在窗口尺寸变化时
+  // （WM_SIZE → HandleResize → OnWindowSizeChanged → SendWindowMetrics）
+  // 才把 GetDpiScale() 一起报出去的。
+  //
+  // 磁贴窗口是盖住整个虚拟屏的，缩放变了它**尺寸没变**，于是
+  // embedder 永远没有机会上报新 dpr —— Flutter 的 MediaQuery.devicePixelRatio
+  // 就永远停在旧值。
+  //
+  // 所以转发之后要**强制触发一次尺寸变化**。用同样的尺寸再 SetWindowPos
+  // 一次就行：Windows 认为尺寸"变了"（哪怕数值相同），会发 WM_SIZE。
+  // 注意：必须让**尺寸真的变一下**，再变回来。
+  // 用完全相同的尺寸调 SetWindowPos，Windows 认为"没变"，**不会发 WM_SIZE**，
+  // embedder 也就没机会上报新 dpr（实测：这样转发过去 Flutter 的 dpr 纹丝不动）。
+  //
+  // 所以先缩小 1 像素再恢复，两次都会发 WM_SIZE。
+  RECT cr{};
+  ::GetClientRect(child, &cr);
+  const int w = cr.right - cr.left;
+  const int h = cr.bottom - cr.top;
+  if (w > 1 && h > 1) {
+    ::SetWindowPos(child, nullptr, 0, 0, w - 1, h - 1,
+                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+  }
+  ::SetWindowPos(child, nullptr, 0, 0, w, h,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+
+}
+
 // 系统当前是否浅色主题（注册表 AppsUseLightTheme，1=浅色）。
 // 深浅色适配用：卡片文字/描边按"底子明暗"翻转，保证可读性。
 // 它也要被别的翻译单元调用，所以不能留在匿名 namespace 里。
@@ -778,8 +894,12 @@ bool SystemIsLightTheme() {
   return v != 0;
 }
 
+
 namespace {
 FlutterWindow* g_main_window = nullptr;
+
+
+
 }  // namespace
 
 FlutterWindow* FlutterWindow::instance() { return g_main_window; }
@@ -850,8 +970,9 @@ bool FlutterWindow::OnCreate() {
           flutter_controller_->engine()->messenger(), kChannelName,
           &flutter::StandardMethodCodec::GetInstance());
   method_channel_->SetMethodCallHandler(
-      [hwnd](const auto& call, auto result) {
-        HandleMethodCall(call, std::move(result), hwnd);
+      [hwnd, view = flutter_controller_->view()->GetNativeWindow()](
+          const auto& call, auto result) {
+        HandleMethodCall(call, std::move(result), hwnd, view);
       });
 
   // 磁贴窗口不接受文件拖放：它常驻 Z 序最底，被任何窗口盖住就够不到，
@@ -959,10 +1080,39 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   // 让卡片按"屏内相对位置"重新钉一遍——缩放一变，同一个逻辑坐标就落到别处了。
   if (message == WM_DPICHANGED) {
     CoverVirtualScreen(hwnd, "WM_DPICHANGED");
+    // 把 DPI 变化转发给 Flutter 的视图窗口（embedder 的 HostWindow）。
+    //
+    // 这一步**不能省**，它是「一切换显示器卡片就乱飞」的最后一环。
+    //
+    // Windows 在改缩放时会先给**父窗口**发 WM_DPICHANGED_BEFOREPARENT
+    // (0x02E2)，由父窗口负责转给孩子。embedder 就是靠这条消息更新它
+    // 内部的 current_dpi_，Flutter 的 devicePixelRatio 才有新值
+    // （见 engine 的 shell/platform/windows/flutter_window.cc:526）。
+    //
+    // 我们的磁贴窗口是 embedder 窗口的父（SetChildContent 做的
+    // SetParent），但**从来没有转发过这条消息** —— 于是 embedder 的
+    // current_dpi_ 永远停在旧值，Flutter 的 dpr 也永远停在旧值。
+    //
+    // 后果：Dart 侧按旧 dpr 换算卡片位置，还把结果存盘固化。
+    // 实测改一次分辨率，卡片偏了 805 个像素且再也回不来。
+    //
+    // 转发用 SendMessageChild 同步发，这样 embedder 处理完我们再往下走，
+    // 顺序才可靠（PostMessage 是异步的，embedder 可能在别的地方才处理）。
+    ForwardDpiChangedToFlutterView(hwnd, wparam, lparam);
     if (method_channel_) {
       method_channel_->InvokeMethod(
           "displayChanged", std::make_unique<flutter::EncodableValue>(true));
     }
+    return 0;
+  }
+
+  // WM_DPICHANGED_BEFOREPARENT：系统给父窗口的 DPI 预告，必须转给孩子。
+  //
+  // Windows 的规矩是「父先收，再由父转发给孩子」，父窗口不转发，
+  // 孩子的 DPI 状态就永远更新不了。embedder 的 HostWindow 依赖这条
+  // 消息（kWmDpiChangedBeforeParent）来刷新 current_dpi_。
+  if (message == kWmDpiChangedBeforeParent) {
+    ForwardDpiChangedToFlutterView(hwnd, wparam, lparam);
     return 0;
   }
 
