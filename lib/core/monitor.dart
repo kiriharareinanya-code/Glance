@@ -164,3 +164,132 @@ bool coordsInSync({
   if ((physH - windowH).abs() > 1.5) return false;
   return true;
 }
+
+/// 一张卡的锚点：它属于哪块屏、在屏里的相对位置。
+///
+/// [monitorId] 为 null 表示"从没记过家"（老配置，或者加卡时还没对过账）。
+typedef CardAnchor = ({String? monitorId, double? relX, double? relY});
+
+/// 一次对账算出来的结果。
+typedef Placement = ({
+  double x,
+  double y,
+  /// 锚点要不要改；null 表示保持不变。
+  ///
+  /// **只有两种情况会给出非 null**：老配置的枚举名要升级成稳定标识、
+  /// 或者从没记过家的卡片要认领一次。屏的来去**不会**改写锚点。
+  CardAnchor? newAnchor,
+});
+
+/// 对一张卡做对账：算出它现在该在哪，以及锚点要不要改。
+///
+/// 抽成纯函数是因为这里出过两次 bug（dpr 不同步、切屏改写锚点），
+/// 而这两种病都没法靠手点复现 —— 得真去插拔屏、改分辨率。
+///
+/// 四种情况：
+///   1. **家还在** → 按屏内相对位置钉回去。这是"换分辨率/换缩放后位置不错乱"的正解。
+///   2. **老配置的 id 是枚举名**（`\.\DISPLAY1`）→ 顺手升级成稳定标识，位置不动。
+///   3. **家暂时不在了**（屏被拔掉、Win+P 切到别的屏）→ 只把卡片**临时**挪到
+///      最近的现存屏上，**绝不改写锚点**。屏回来时才能按原位置恢复。
+///   4. **从没记过家** → 按当前位置认领一块屏，只发生一次。
+///
+/// 第 3 条是这条链路上最容易写错的地方：如果"临时挪一下"的同时把锚点也改了，
+/// 卡片就永久认了新家，切回来再也回不到原位 —— 而且每切一次误差累积一次。
+Placement resolvePlacement({
+  required double x,
+  required double y,
+  required double cardW,
+  required double cardH,
+  required CardAnchor anchor,
+  required List<MonitorRect> monitors,
+  required List<MonitorRect> lastMonitors,
+  required double windowX,
+  required double windowY,
+  required double dpr,
+  required double boundsW,
+  required double boundsH,
+}) {
+  var nx = x, ny = y;
+  CardAnchor? newAnchor;
+  final home = monitorById(monitors, anchor.monitorId);
+
+  if (home != null) {
+    // 情况 1 / 2：家还在。
+    if (anchor.monitorId != home.id) {
+      // 老配置存的是枚举名，兜底匹配上了。顺手升级成稳定标识，
+      // 相对位置原样保留（枚举名随时可能被 Windows 重编号，靠它匹配不可靠）。
+      newAnchor = (
+        monitorId: home.id,
+        relX: anchor.relX,
+        relY: anchor.relY,
+      );
+    }
+    nx = anchoredTopLeft(
+      monitorOrigin: home.x.toDouble(),
+      monitorSize: home.w.toDouble(),
+      rel: anchor.relX ?? 0.5,
+      windowOrigin: windowX,
+      dpr: dpr,
+      cardSize: cardW,
+    );
+    ny = anchoredTopLeft(
+      monitorOrigin: home.y.toDouble(),
+      monitorSize: home.h.toDouble(),
+      rel: anchor.relY ?? 0.5,
+      windowOrigin: windowY,
+      dpr: dpr,
+      cardSize: cardH,
+    );
+  } else if (anchor.monitorId == null) {
+    // 情况 4：从没记过家。按当前位置认领，位置不动。
+    final h = homeOf(
+      monitors,
+      physicalCenter(windowX, nx, cardW, dpr),
+      physicalCenter(windowY, ny, cardH, dpr),
+    );
+    if (h != null) {
+      newAnchor = (monitorId: h.id, relX: h.relX, relY: h.relY);
+    }
+  } else {
+    // 情况 3：家暂时不在了。
+    //
+    // **锚点一个字都不动**，只把卡片临时摆到最近的现存屏上，
+    // 保持它在原来那块屏里的相对位置。等那块屏回来，情况 1 会按原锚点恢复。
+    //
+    // 挪的时候用上一次的屏矩形（lastMonitors）来算相对位置，而不是用
+    // 卡片当前的窗口坐标反推：卡片当前坐标可能已经被上一轮 clamp 过，
+    // 拿它反推会得到偏掉的相对位置。
+    final old = monitorById(lastMonitors, anchor.monitorId);
+    if (old != null && old.w > 0 && old.h > 0) {
+      final target = nearestMonitor(
+          monitors, old.x + old.w / 2.0, old.y + old.h / 2.0);
+      if (target != null) {
+        nx = anchoredTopLeft(
+          monitorOrigin: target.x.toDouble(),
+          monitorSize: target.w.toDouble(),
+          rel: anchor.relX ?? 0.5,
+          windowOrigin: windowX,
+          dpr: dpr,
+          cardSize: cardW,
+        );
+        ny = anchoredTopLeft(
+          monitorOrigin: target.y.toDouble(),
+          monitorSize: target.h.toDouble(),
+          rel: anchor.relY ?? 0.5,
+          windowOrigin: windowY,
+          dpr: dpr,
+          cardSize: cardH,
+        );
+      }
+    }
+    // 连 lastMonitors 里都没有（重启后第一次对账，内存里没上一轮的屏）：
+    // 位置保持不动，交给下面的 clamp 兜住，别乱迁。
+  }
+
+  // 夹回可视区：换分辨率、屏变少、网格变大都可能把卡片挤出去，
+  // 而完全看不见的卡片也就点不到、拖不回来。
+  nx = nx.clamp(0.0, (boundsW - cardW) < 0 ? 0.0 : boundsW - cardW);
+  ny = ny.clamp(0.0, (boundsH - cardH) < 0 ? 0.0 : boundsH - cardH);
+
+  return (x: nx, y: ny, newAnchor: newAnchor);
+}

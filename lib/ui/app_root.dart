@@ -235,8 +235,15 @@ class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObser
   }
 
   /// 面板里改过东西（尺寸、网格）之后，把所有卡片的家刷新一遍。
+  ///
+  /// **跳过"家暂时不在"的卡片**：那种卡片正被临时摆在别的屏上
+  /// （屏被切走/拔掉了），这时候重算锚点会把"临时位置"固化成新家，
+  /// 等原来的屏回来就再也回不去了 —— 正是「切换显示器后位置变样」的另一条路径。
+  ///
+  /// 用户真想让它归到新屏，拖一下就行（拖拽走 [anchorCard]，不受这条限制）。
   void _anchorAll() {
     for (final c in widget.state.cards) {
+      if (monitorById(_lastMonitors, c.monitorId) == null) continue;
       anchorCard(c);
     }
   }
@@ -367,91 +374,35 @@ class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObser
       for (final c in widget.state.cards) {
         final size = c.pxSize(widget.state.settings.gridCell,
             widget.state.settings.gridGap);
-        final home = monitorById(monitors, c.monitorId);
+        final before = (c.x, c.y);
 
-        if (home != null) {
-          // 老配置迁移：卡片的家记的是 `\.\DISPLAY1` 这种枚举名，
-          // 现在 native 报的是稳定标识。这里把它升级成稳定标识，
-          // 免得以后每次都靠 devName 兜底匹配（枚举名会被重编号，
-          // 兜底匹配本身就不可靠）。
-          if (c.monitorId != home.id) {
-            c.anchorTo(monitorId: home.id, relX: c.relX ?? 0.5, relY: c.relY ?? 0.5);
-          }
-          // 情况 1：家还在，按相对位置算出该在哪，对不上就钉回去
-          final wantX = anchoredTopLeft(
-            monitorOrigin: home.x.toDouble(),
-            monitorSize: home.w.toDouble(),
-            rel: c.relX ?? 0.5,
-            windowOrigin: vx,
-            dpr: dprSync,
-            cardSize: size.w,
-          );
-          final wantY = anchoredTopLeft(
-            monitorOrigin: home.y.toDouble(),
-            monitorSize: home.h.toDouble(),
-            rel: c.relY ?? 0.5,
-            windowOrigin: vy,
-            dpr: dprSync,
-            cardSize: size.h,
-          );
-          if ((wantX - c.x).abs() > kAnchorEpsilon ||
-              (wantY - c.y).abs() > kAnchorEpsilon) {
-            c.x = wantX;
-            c.y = wantY;
-            moved++;
-          }
-        } else {
-          // 情况 2：家被拔了 —— 迁到最近那块屏，保持它在原屏里的相对位置
-          final physCX = physicalCenter(vx, c.x, size.w, dprSync);
-          final physCY = physicalCenter(vy, c.y, size.h, dprSync);
-          final oldHome = monitorAt(_lastMonitors, physCX, physCY);
-          if (oldHome != null &&
-              !monitors.any((m) => m.id == oldHome.id)) {
-            final target = nearestMonitor(monitors,
-                oldHome.x + oldHome.w / 2.0, oldHome.y + oldHome.h / 2.0);
-            if (target != null) {
-              c.x = anchoredTopLeft(
-                monitorOrigin: target.x.toDouble(),
-                monitorSize: target.w.toDouble(),
-                rel: (physCX - oldHome.x) / oldHome.w,
-                windowOrigin: vx,
-                dpr: dprSync,
-                cardSize: size.w,
-              );
-              c.y = anchoredTopLeft(
-                monitorOrigin: target.y.toDouble(),
-                monitorSize: target.h.toDouble(),
-                rel: (physCY - oldHome.y) / oldHome.h,
-                windowOrigin: vy,
-                dpr: dprSync,
-                cardSize: size.h,
-              );
-              moved++;
-            }
-          }
+        // 对账逻辑全在 resolvePlacement 里（纯函数，有单测钉着）。
+        // 这里只负责把结果写回卡片、统计有没有变化。
+        final placement = resolvePlacement(
+          x: c.x,
+          y: c.y,
+          cardW: size.w,
+          cardH: size.h,
+          anchor: (monitorId: c.monitorId, relX: c.relX, relY: c.relY),
+          monitors: monitors,
+          lastMonitors: _lastMonitors,
+          windowX: vx,
+          windowY: vy,
+          dpr: dprSync,
+          boundsW: bounds.width,
+          boundsH: bounds.height,
+        );
+
+        c.x = placement.x;
+        c.y = placement.y;
+        if (placement.newAnchor != null) {
+          final a = placement.newAnchor!;
+          c.anchorTo(monitorId: a.monitorId!, relX: a.relX!, relY: a.relY!);
+          claimed++;
         }
-
-        // 夹回可视区：换分辨率、屏变少、网格变大都可能把卡片挤出去，
-        // 而完全看不见的卡片也就点不到、拖不回来。
-        final nx = snap.clamp(c.x, 0, math.max(0.0, bounds.width - size.w));
-        final ny = snap.clamp(c.y, 0, math.max(0.0, bounds.height - size.h));
-        if (nx != c.x || ny != c.y) {
-          c.x = nx;
-          c.y = ny;
+        if ((c.x - before.$1).abs() > kAnchorEpsilon ||
+            (c.y - before.$2).abs() > kAnchorEpsilon) {
           moved++;
-        }
-
-        // 情况 3（以及迁移之后）：认一块新家。位置本身不动。
-        if (monitorById(monitors, c.monitorId) == null) {
-          final h = homeOf(
-            monitors,
-            physicalCenter(vx, c.x, size.w, dprSync),
-            physicalCenter(vy, c.y, size.h, dprSync),
-          );
-          if (h != null) {
-            c.anchorTo(monitorId: h.id, relX: h.relX, relY: h.relY);
-            claimed++;
-          }
         }
       }
 
