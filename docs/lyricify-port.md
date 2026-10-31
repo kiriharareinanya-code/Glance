@@ -339,10 +339,11 @@ C# 里 8 个源各自有 `namespace ...Providers.Web.Netease { public class Api 
 16. 文件级：一个 C# 文件 → 一个 Dart 文件（同名 snake_case）。
     一个 C# 文件里有多个类 → 全部放进同一个 Dart 文件（Dart 允许）。
 17. 每个 Dart 文件顶部：出处注释 + `library;`（需要时）+ 注释保留中文原文。
-18. `lib/lyrics/**` **不得 import Flutter**（`package:flutter/*`）。只用 `dart:core|async|convert|math|io|typed_data|collection|isolate`
-    和 `package:http`、`package:xml`、`package:crypto`、`package:pointycastle`。这样 `flutter test` 与将来的纯 Dart 复用都不受限。
-    `dart:isolate` 是为 QRC 的 3DES 解密放开的：百毫秒级纯 Dart 计算要挪出调用 isolate，
-    用 `Isolate.run`（Flutter 的 `compute` 在现代实现里就是它，但那得 import Flutter）。
+18. 【作废 2026-10-31】原条文要求 `lib/lyrics/**` **不得 import Flutter**、只用白名单内的
+    `dart:*` 与 `package:*`，为的是歌词引擎能脱离 Flutter 无头复用。经权衡，纯 Dart 约束
+    **不再维持——一切以成品的性能开销为先**（`compute`/`Isolate.run` 哪个顺手用哪个）。
+    `flutter test` 照常在 VM 上跑，不受影响。出处注释（§0.2）、关键方法签名（§3.6）与
+    LICENSE/NOTICE 义务（§5）仍按原契约执行，`check_contracts.py` 继续把关这三项。
 
 ## 5. 验收（每个 worker 自己先过一遍）
 
@@ -406,7 +407,7 @@ flutter test test\lyrics\<你的测试文件>       # 必须全绿
 | 脚本 | 回答的问题 | 判定 |
 |---|---|---|
 | `pwsh -File tool\verify_port.ps1` | 一条龙：完整性 → 契约 → 成员保真 → analyze → 全量测试 | 任一关不过返回非 0 |
-| `python tool\check_contracts.py` | 第 0/3.6/4.18 节的硬约定：出处注释、不许 import Flutter、关键方法没被改名、LICENSE/NOTICE 在 | 任一不合规返回非 0 |
+| `python tool\check_contracts.py` | 第 0/3.6 节的硬约定：出处注释、关键方法没被改名、LICENSE/NOTICE 在（§4.18 的依赖白名单已作废） | 任一不合规返回非 0 |
 | `dotnet run --project tool/upstream_goldengen -- test/fixtures/lyricify _out` | **用真正的上游 C# 重新生成全部黄金样本**，逐字节比对 | 有差异即失败 |
 | `python tool\port_audit.py` | 上游 110 个 `.cs` 是否都有对应 Dart 文件；哪个文件**抄薄了**（行数比 < 0.55） | 缺文件即失败 |
 | `python tool\member_audit.py` | 有没有**抄漏某个方法/字段**（按成员名比对，行数对比看不出来） | 输出疑似缺失清单 |

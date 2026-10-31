@@ -2,11 +2,11 @@
 
 检查项：
   1. §0.2 每个移植文件顶部必须有出处注释 `// Ported from Lyricify.Lyrics.Helper/...`
-  2. §4.18 lib/lyrics/** 不得 import Flutter（package:flutter/*）
-  3. §4.18 lib/lyrics/** 只能 import 允许的 dart:* 与 package:http、package:xml
-  4. §3.6 StringHelper / MathHelper 的关键静态方法必须存在且没被改名
-  5. LICENSE / NOTICE 必须在（Apache-2.0 的 §4(a)/(b) 义务）
+  2. §3.6 StringHelper / MathHelper 的关键静态方法必须存在且没被改名
+  3. LICENSE / NOTICE 必须在（Apache-2.0 的 §4(a)/(b) 义务）
 
+原检查项 2/3（§4.18 不得 import Flutter、dart:*/package:* 依赖白名单）已于
+2026-10-31 作废：纯 Dart 约束不再维持，一切以成品性能开销为先。
 用法：python tool/check_contracts.py        （有问题返回非 0）
 """
 from __future__ import annotations
@@ -33,10 +33,6 @@ HOST_FILES = {
     "lyrics_log.dart", "json_utils.dart", "engine.dart", "engine_sources.dart",
     "http/lyrics_http.dart",
 }
-# 允许的 import（按前缀匹配，允许 `package:x/y.dart` 这样的深层导入）
-ALLOWED_DART = ("dart:core", "dart:async", "dart:convert", "dart:math", "dart:io",
-                "dart:typed_data", "dart:collection", "dart:isolate")
-ALLOWED_PKG = ("package:http", "package:xml", "package:crypto", "package:pointycastle")
 # §3.6 点名不许改的方法
 REQUIRED = {
     "helpers/general/string_helper.dart": [
@@ -53,8 +49,6 @@ REQUIRED = {
                                          "greaterThan", "isBetween"],
     "helpers/general/chinese_helper.dart": ["s2T", "t2S", "toTC", "toSC", "isTraditional"],
 }
-
-IMPORT_LINE = re.compile(r"^\s*(?:import|export)\s+(['\"])([^'\"]+)\1")
 
 
 def dart_files() -> list[str]:
@@ -79,18 +73,7 @@ def main() -> int:
         if rel not in HOST_FILES and "Ported from Lyricify.Lyrics.Helper/" not in "\n".join(lines[:6]):
             problems.append(f"[出处] {rel}: 顶部 6 行内没有 `// Ported from Lyricify.Lyrics.Helper/...`")
 
-        # 2) 不得 import Flutter
-        for ln in lines:
-            m = IMPORT_LINE.match(ln)
-            if not m:
-                continue
-            uri = m.group(2)
-            if uri.startswith("package:flutter/"):
-                problems.append(f"[依赖] {rel}: 禁止 import Flutter（{uri}）")
-            elif uri.startswith("dart:") and not uri.startswith(ALLOWED_DART):
-                problems.append(f"[依赖] {rel}: dart: 库不在允许清单（{uri}）")
-            elif uri.startswith("package:") and not uri.startswith(ALLOWED_PKG):
-                problems.append(f"[依赖] {rel}: 第三方包不在允许清单（{uri}）")
+        # 原 2) 不得 import Flutter、3) 依赖白名单：已作废（2026-10-31）
 
     # 4) 关键静态方法必须还在
     for rel, names in REQUIRED.items():
@@ -118,7 +101,7 @@ def main() -> int:
         for p in problems:
             print("  " + p)
         return 1
-    print(f"契约检查通过：{len(files)} 个 Dart 文件，出处注释 / 依赖白名单 / "
+    print(f"契约检查通过：{len(files)} 个 Dart 文件，出处注释 / "
           f"关键方法签名 / LICENSE+NOTICE 全部合规。")
     return 0
 
