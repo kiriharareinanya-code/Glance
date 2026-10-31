@@ -8,10 +8,10 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # 插件 HTTP 请求的 User-Agent 全都从这一行派生，别在别处再写死一份。
 #
 # 读法：pubspec 的 `A.B.C+D` 在 Windows 上就是四段文件版本 A.B.C.D，
-# 所以下面这行对应的版本号是 0.2.0.138。
+# 所以下面这行对应的版本号是 0.2.0.140。
 #
 # 规矩：每加一个 git 节点，最后一段 +2（0.1.1.120 -> 0.1.1.122 -> 0.1.1.124）。
-version: 0.2.0+138
+version: 0.2.0+140
 environment:
   sdk: ^3.12.2
 

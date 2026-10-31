@@ -185,7 +185,7 @@ const List<BuiltinSpec> kBuiltinSpecs = [
         'key': 'net',
         'type': 'boolean',
         'label': '显示网速',
-        'desc': '只看 CPU 和内存的话关掉能再省一点重绘',
+        'desc': '关掉后底部省出一行，四个圆环能再大一些',
         'default': true
       },
     ],

@@ -135,35 +135,52 @@ class PerfWidget extends BuiltinController {
     final tall = ctx.grid.rows >= 3;
     // 2x2 与 3x3 放得下 2×2 仪表阵；3x2/4x2 用一排四个
     final twoCol = narrow || tall;
-    final gaugeSize = narrow ? 46.0 : (tall ? 88.0 : 60.0);
-    final pctSize = narrow ? 12.0 : 15.0;
+    final showNet = ctx.settings['net'] != false;
+
+    // 尺寸自适应：圆环从卡片实际可用空间里算，而不是写死——空间利用率
+    // 的关键。仪表单元外壳 ≈ 标签(0.19R) + 间距4 + 环 + 间距3 + 百分比
+    // (0.30R)，闭合解 R = (可用高度 - 7) / 1.49，再被宽度/上限夹住。
+    // ctx.size 为 0（预览/异常环境）时兜底 80。
+    final availW = math.max(80.0, ctx.size.width - 16);
+    final availH = math.max(80.0, ctx.size.height - 12);
+    final netChrome = showNet ? 16.0 + 6 : 0.0; // 网速行 + 与仪表的间距
+    double ring;
+    if (twoCol) {
+      ring = ((availH - netChrome - 6) / 2 - 7) / 1.49;
+      ring = math.min(ring, (availW - 12) / 2);
+    } else {
+      ring = math.min((availH - netChrome - 7) / 1.49, (availW - 24) / 4);
+    }
+    ring = ring.clamp(40.0, 140.0);
+    final labelSize = (ring * 0.19).clamp(9.5, 13.0);
+    final pctSize = (ring * 0.30).clamp(12.0, 28.0);
+    final iconScale = 0.34;
 
     // ---- 圆环仪表单元：小标签在上、四分之三环内放图标、占用率在下 ----
     Widget gauge(String label, IconData icon, double pct, Color color) {
       return Column(mainAxisSize: MainAxisSize.min, children: [
         Text(label,
             style: TextStyle(
-                fontSize: narrow ? 9.5 : 11,
+                fontSize: labelSize,
                 fontWeight: nodeWeight(500),
                 color: fg.withValues(alpha: 0.55))),
-        const SizedBox(height: 4),
+        const SizedBox(height: 2),
         SizedBox(
-          width: gaugeSize,
-          height: gaugeSize,
+          width: ring,
+          height: ring,
           child: Stack(alignment: Alignment.center, children: [
             CustomPaint(
-              size: Size.square(gaugeSize),
+              size: Size.square(ring),
               painter: _GaugePainter(
                 frac: pct < 0 ? 0 : pct / 100,
                 track: fg.withValues(alpha: 0.12),
                 fill: color,
               ),
             ),
-            Icon(icon,
-                size: gaugeSize * 0.34, color: fg.withValues(alpha: 0.55)),
+            Icon(icon, size: ring * iconScale, color: fg.withValues(alpha: 0.55)),
           ]),
         ),
-        const SizedBox(height: 3),
+        const SizedBox(height: 2),
         Text(pct < 0 ? '—' : '${pct.round()}%',
             style: TextStyle(
                 fontSize: pctSize,
@@ -206,7 +223,7 @@ class PerfWidget extends BuiltinController {
         ? Column(mainAxisSize: MainAxisSize.min, children: [
             Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: [gauges[0], gauges[1]]),
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
             Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: [gauges[2], gauges[3]]),
           ])
@@ -214,16 +231,16 @@ class PerfWidget extends BuiltinController {
             children: gauges);
 
     final children = <Widget>[grid];
-    if (ctx.settings['net'] != false) {
+    if (showNet) {
       children.add(Center(child: netRow));
     }
 
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
       child: Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          children: withGaps(children, 8),
+          children: withGaps(children, 6),
         ),
       ),
     );
