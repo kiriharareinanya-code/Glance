@@ -196,8 +196,12 @@ stat 就够吃掉一帧。
 - **Dart 侧**：1Hz 定时器 + 一次 MethodChannel 往返 + 一次
   `renderWidget` 局部重绘。与时钟磁贴同一节奏，时钟本来就每秒重绘；
   通道失败时保留上一次显示，不弹错误。
-- **刻意不做的**：GPU 占用（要 PDH 计数器，名字还本地化，复杂度
-  配不上收益）；磁盘活动（同理）；常驻采样线程（没人看也在采就是
-  纯浪费——按需拉取天然解决）。
+- **GPU / 磁盘**：走 PDH 英文计数器（`\GPU Engine(*)\Utilization
+  Percentage`、`\PhysicalDisk(*)\% Idle Time`），与 CPU/网速共用一次
+  1Hz 采集，惰性建查询、失败自动重建；本地化系统用
+  PdhAddEnglishCounter 规避计数器名翻译问题。
+- **刻意不做的**：常驻采样线程（没人看也在采就是纯浪费——按需拉取
+  天然解决）；GPU 按进程明细展示（Task Manager 级别的 UI 复杂度，
+  磁贴只需要一个总数）。
 - 已知边界：PPPoE 拨号下 WAN Miniport 与物理网卡同时 Up，网速会
   数两遍（见 perf_monitor.cpp 注释）。家用以太网/Wi-Fi 不受影响。

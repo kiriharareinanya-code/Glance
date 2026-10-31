@@ -20,12 +20,18 @@
 #include <ws2def.h>
 #include <ws2ipdef.h>
 #include <iphlpapi.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 #include <netioapi.h>
 
 #include "perf_monitor.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -41,6 +47,101 @@ unsigned long long FileTimeToUll(const FILETIME& ft) {
 PerfMonitor& PerfMonitor::Instance() {
   static PerfMonitor instance;
   return instance;
+}
+
+// ---- PDH：GPU / 磁盘 ----
+
+void PerfMonitor::PdhReset() {
+  if (pdh_query_) {
+    PdhCloseQuery(pdh_query_);
+    pdh_query_ = nullptr;
+  }
+  gpu_counter_ = nullptr;
+  disk_counter_ = nullptr;
+  pdh_ready_ = false;
+  pdh_baseline_ = false;
+}
+
+bool PerfMonitor::PdhEnsure() {
+  if (pdh_ready_) return true;
+  // 用英文路径加计数器：本地化系统上中文计数器名会取不到
+  // （PdhAddEnglishCounter 从 Vista 起可用）。
+  if (PdhOpenQueryW(nullptr, 0, &pdh_query_) != ERROR_SUCCESS) return false;
+  if (PdhAddEnglishCounterW(pdh_query_,
+                            L"\\GPU Engine(*)\\Utilization Percentage", 0,
+                            &gpu_counter_) != ERROR_SUCCESS ||
+      PdhAddEnglishCounterW(pdh_query_,
+                            L"\\PhysicalDisk(*)\\% Idle Time", 0,
+                            &disk_counter_) != ERROR_SUCCESS) {
+    PdhReset();
+    return false;
+  }
+  // 基线采集：速率型计数器要两次采集才有差分，首次调用先采一次垫底。
+  if (PdhCollectQueryData(pdh_query_) != ERROR_SUCCESS) {
+    PdhReset();
+    return false;
+  }
+  pdh_ready_ = true;
+  pdh_baseline_ = false;
+  return true;
+}
+
+/// 把通配计数器的实例值取成 vector；失败返回空。
+static std::vector<std::pair<std::wstring, double>> FormattedInstances(
+    PDH_HCOUNTER counter) {
+  std::vector<std::pair<std::wstring, double>> out;
+  DWORD size = 0;
+  DWORD count = 0;
+  PDH_STATUS st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size,
+                                               &count, nullptr);
+  if (st != PDH_MORE_DATA || size == 0) return out;
+  std::vector<BYTE> buf(size);
+  auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data());
+  st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count,
+                                    items);
+  if (st != ERROR_SUCCESS) return out;
+  for (DWORD i = 0; i < count; ++i) {
+    if (items[i].FmtValue.CStatus != PDH_CSTATUS_VALID_DATA &&
+        items[i].FmtValue.CStatus != PDH_CSTATUS_NEW_DATA) {
+      continue;  // 实例刚创建/刚销毁（进程退出）的那一拍
+    }
+    out.emplace_back(items[i].szName, items[i].FmtValue.doubleValue);
+  }
+  return out;
+}
+
+/// GPU 综合利用率：实例名形如
+///   pid_1234_luid_0x..._phys_0_eng_3_engtype_VideoDecode
+/// 同一 (pid, engtype) 有多个 eng 实例时取组内最大值（避免同一段工作
+/// 被重复计入），再对各组求和、夹到 100。与 LibreHardwareMonitor 同口径。
+double PerfMonitor::GpuUtilization() {
+  auto instances = FormattedInstances(gpu_counter_);
+  if (instances.empty()) return -1.0;
+  std::map<std::pair<int, std::wstring>, double> best;
+  for (const auto& kv : instances) {
+    const wchar_t* pid_tag = wcsstr(kv.first.c_str(), L"pid_");
+    const wchar_t* eng_tag = wcsstr(kv.first.c_str(), L"engtype_");
+    if (!pid_tag || !eng_tag) continue;
+    const int pid = static_cast<int>(_wtoi(pid_tag + 4));
+    auto& slot = best[{pid, std::wstring(eng_tag)}];
+    if (kv.second > slot) slot = kv.second;
+  }
+  double total = 0.0;
+  for (const auto& kv : best) total += kv.second;
+  return std::clamp(total, 0.0, 100.0);
+}
+
+/// 磁盘活动率：% Idle Time → 100-空闲，多块物理盘取最大（合计会超 100，
+/// 对单个圆环而言"最忙的那块盘"才是有意义的那个数字）。
+double PerfMonitor::DiskActivity() {
+  auto instances = FormattedInstances(disk_counter_);
+  if (instances.empty()) return -1.0;
+  double activity = -1.0;
+  for (const auto& kv : instances) {
+    const double a = std::clamp(100.0 - kv.second, 0.0, 100.0);
+    if (a > activity) activity = a;
+  }
+  return activity;
 }
 
 flutter::EncodableMap PerfMonitor::Snapshot() {
@@ -116,6 +217,24 @@ flutter::EncodableMap PerfMonitor::Snapshot() {
     prev_out_octets_ = out_octets;
   }
 
+  // ---- GPU / 磁盘：PDH 计数器（惰性建查询，每拍共用一次采集）----
+  double gpu = -1.0;
+  double disk = -1.0;
+  if (PdhEnsure() && PdhCollectQueryData(pdh_query_) == ERROR_SUCCESS) {
+    if (!pdh_baseline_) {
+      pdh_baseline_ = true;  // 这拍刚补上基线，下拍才有差分
+      pdh_fail_streak_ = 0;
+    } else {
+      gpu = GpuUtilization();
+      disk = DiskActivity();
+      pdh_fail_streak_ = 0;
+    }
+  } else {
+    // 采集失败（GPU Engine 实例集变化/无 GPU/驱动异常）：
+    // 连续多次失败就重建查询，下一拍自然重试；本拍报 -1。
+    if (++pdh_fail_streak_ >= 3) PdhReset();
+  }
+
   has_prev_ = true;
   prev_tick_ms_ = now_ms;
 
@@ -125,6 +244,8 @@ flutter::EncodableMap PerfMonitor::Snapshot() {
   };
   flutter::EncodableMap out{
       {flutter::EncodableValue("cpu"), dbl(cpu)},
+      {flutter::EncodableValue("gpu"), dbl(gpu)},
+      {flutter::EncodableValue("disk"), dbl(disk)},
       {flutter::EncodableValue("memUsed"), u64(mem_used)},
       {flutter::EncodableValue("memTotal"), u64(mem_total)},
       {flutter::EncodableValue("down"), dbl(down_bps)},

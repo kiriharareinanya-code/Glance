@@ -176,7 +176,7 @@ const List<BuiltinSpec> kBuiltinSpecs = [
     id: 'perf',
     name: '性能',
     version: '1.0.0',
-    description: 'CPU、内存与网速，每秒刷新，原生差分零轮询开销',
+    description: 'CPU、内存、GPU、磁盘与网速，每秒刷新，原生差分零轮询开销',
     icon: 'speed',
     sizes: ['2x2', '3x2', '4x2', '3x3'],
     defaultSize: '3x2',

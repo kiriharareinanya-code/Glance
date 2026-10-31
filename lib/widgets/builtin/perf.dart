@@ -1,16 +1,21 @@
 /// 内置组件：性能。
 ///
-/// 常驻的系统性能监视：CPU 占用率、内存用量、网速上下行。每秒一次
-/// MethodChannel 快照，**差分在原生侧算**（两次采样间的 CPU 时间与网卡
-/// 字节数存在 PerfMonitor 实例里），Dart 侧每次只拿一个轻量 map。
+/// 常驻的系统性能监视：CPU / 内存 / GPU / 磁盘各画一个**四分之三圆环
+/// 仪表**（小标签在上、环内放图标、占用率在环下方），网速是速率不是
+/// 占用率，保持文字行。每秒一次 MethodChannel 快照，**差分在原生侧算**
+/// （两次采样间的 CPU 时间、网卡字节与 PDH 计数器存在 PerfMonitor 实例
+/// 里），Dart 侧每次只拿一个轻量 map。
 ///
 /// 开销预算（「一切以成品的性能开销为重」）：
-///   - 原生：GetSystemTimes + GlobalMemoryStatusEx + GetIfTable2，微秒级，
-///     无轮询线程；没放这张卡就是零开销
+///   - 原生：GetSystemTimes + GlobalMemoryStatusEx + GetIfTable2 +
+///     一次 PdhCollectQueryData，微秒级，无轮询线程；没放这张卡就是
+///     零开销
 ///   - Dart：1Hz 定时器 + 一次通道往返 + 一次 renderWidget 局部重绘——
 ///     和时钟磁贴同一节奏（时钟本来就每秒重绘）
-///   - 不碰磁盘；GPU 要走 PDH 计数器且名字本地化坑多，暂缓
+///   - 常驻 PDH 查询句柄惰性创建；GPU 无硬件/驱动异常时报 -1 显示「—」
 library;
+
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -39,6 +44,44 @@ String perfFormatSpeed(double? bytesPerSec) {
 String perfFormatMem(double bytes) {
   if (bytes < 1 << 30) return '${(bytes / (1 << 20)).round()} MB';
   return '${(bytes / (1 << 30)).toStringAsFixed(1)} GB';
+}
+
+/// 四分之三圆环：缺口朝下，进度从左下（135°）顺时针 270° 到右下（45°）。
+/// 占用率文字落在缺口正下方，环内放图标——仪表的语义一眼可读。
+class _GaugePainter extends CustomPainter {
+  _GaugePainter({required this.frac, required this.track, required this.fill});
+
+  final double frac;
+  final Color track;
+  final Color fill;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const start = 135 * math.pi / 180;
+    const sweep = 270 * math.pi / 180;
+    final stroke = size.shortestSide * 0.085;
+    final radius = (size.shortestSide - stroke) / 2 - 1;
+    final rect =
+        Rect.fromCircle(center: size.center(Offset.zero), radius: radius);
+
+    Paint paintOf(Color color) => Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke
+      ..strokeCap = StrokeCap.round
+      ..color = color;
+
+    canvas.drawArc(rect, start, sweep, false, paintOf(track));
+    final f = frac.clamp(0.0, 1.0);
+    if (f > 0) {
+      // 进度极小时 rounded cap 会画成一整颗圆点，看起来像"空转有数"，
+      // 压到 0 就什么都不画。
+      canvas.drawArc(rect, start, sweep * f, false, paintOf(fill));
+    }
+  }
+
+  @override
+  bool shouldRepaint(_GaugePainter old) =>
+      old.frac != frac || old.track != track || old.fill != fill;
 }
 
 class PerfWidget extends BuiltinController {
@@ -77,98 +120,111 @@ class PerfWidget extends BuiltinController {
   Widget _body(Color fg) {
     final s = _last!;
     final cpu = (s['cpu'] as num?)?.toDouble() ?? -1;
+    final gpu = (s['gpu'] as num?)?.toDouble() ?? -1;
+    final disk = (s['disk'] as num?)?.toDouble() ?? -1;
     final memUsed = (s['memUsed'] as num?)?.toDouble() ?? 0;
     final memTotal = (s['memTotal'] as num?)?.toDouble() ?? 0;
     final down = (s['down'] as num?)?.toDouble();
     final up = (s['up'] as num?)?.toDouble();
 
-    // 跟"莫奈取色"联动的强调色（与时钟磁贴同一手法）
+    // 跟"莫奈取色"联动的强调色（与时钟磁贴同一手法）。
+    // 占用率满载转暖红——监视卡要让人扫一眼就知道"不对劲"。
     final accent = nodeColor(ctx.themeAccent ?? '#7CC7FF');
+    final hot = const Color(0xFFFF7A6B);
     final narrow = ctx.size.width < 210;
     final tall = ctx.grid.rows >= 3;
-    final valueSize = tall ? 17.0 : 14.5;
+    // 2x2 与 3x3 放得下 2×2 仪表阵；3x2/4x2 用一排四个
+    final twoCol = narrow || tall;
+    final gaugeSize = narrow ? 46.0 : (tall ? 88.0 : 60.0);
+    final pctSize = narrow ? 12.0 : 15.0;
 
-    Widget row(String label, Widget value) {
-      return Row(children: [
+    // ---- 圆环仪表单元：小标签在上、四分之三环内放图标、占用率在下 ----
+    Widget gauge(String label, IconData icon, double pct, Color color) {
+      return Column(mainAxisSize: MainAxisSize.min, children: [
         Text(label,
             style: TextStyle(
-                fontSize: 11,
+                fontSize: narrow ? 9.5 : 11,
                 fontWeight: nodeWeight(500),
                 color: fg.withValues(alpha: 0.55))),
-        const Spacer(),
-        value,
+        const SizedBox(height: 4),
+        SizedBox(
+          width: gaugeSize,
+          height: gaugeSize,
+          child: Stack(alignment: Alignment.center, children: [
+            CustomPaint(
+              size: Size.square(gaugeSize),
+              painter: _GaugePainter(
+                frac: pct < 0 ? 0 : pct / 100,
+                track: fg.withValues(alpha: 0.12),
+                fill: color,
+              ),
+            ),
+            Icon(icon,
+                size: gaugeSize * 0.34, color: fg.withValues(alpha: 0.55)),
+          ]),
+        ),
+        const SizedBox(height: 3),
+        Text(pct < 0 ? '—' : '${pct.round()}%',
+            style: TextStyle(
+                fontSize: pctSize,
+                fontWeight: nodeWeight(800),
+                color: pct < 0 ? fg.withValues(alpha: 0.6) : color,
+                height: 1.0,
+                fontFeatures: const [FontFeature.tabularFigures()])),
       ]);
     }
 
-    Widget valueText(String text, Color color, {double? size, int weight = 700}) {
-      return Text(text,
+    // ---- 网速行（速率不是占用率，不做圆环）----
+    Widget netRow = Row(mainAxisSize: MainAxisSize.min, children: [
+      Icon(Icons.south_rounded, size: 13, color: fg.withValues(alpha: 0.45)),
+      Text(perfFormatSpeed(down),
           style: TextStyle(
-              fontSize: size ?? valueSize,
-              fontWeight: nodeWeight(weight),
-              color: color,
-              height: 1.1,
-              fontFeatures: const [FontFeature.tabularFigures()]));
+              fontSize: 12,
+              fontWeight: nodeWeight(600),
+              color: fg,
+              fontFeatures: const [FontFeature.tabularFigures()])),
+      const SizedBox(width: 8),
+      Icon(Icons.north_rounded, size: 13, color: fg.withValues(alpha: 0.45)),
+      Text(perfFormatSpeed(up),
+          style: TextStyle(
+              fontSize: 12,
+              fontWeight: nodeWeight(600),
+              color: fg,
+              fontFeatures: const [FontFeature.tabularFigures()])),
+    ]);
+
+    // ---- 排版：CPU / 内存 / GPU / 磁盘四个仪表 + 网速 ----
+    final gauges = [
+      gauge('CPU', Icons.memory_rounded, cpu, cpu >= 90 ? hot : accent),
+      gauge('内存', Icons.dns_rounded,
+          memTotal > 0 ? memUsed / memTotal * 100 : -1, accent),
+      gauge('GPU', Icons.developer_board_rounded, gpu,
+          gpu >= 90 ? hot : accent),
+      gauge('磁盘', Icons.storage_rounded, disk, disk >= 90 ? hot : accent),
+    ];
+    Widget grid = twoCol
+        ? Column(mainAxisSize: MainAxisSize.min, children: [
+            Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [gauges[0], gauges[1]]),
+            const SizedBox(height: 8),
+            Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [gauges[2], gauges[3]]),
+          ])
+        : Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: gauges);
+
+    final children = <Widget>[grid];
+    if (ctx.settings['net'] != false) {
+      children.add(Center(child: netRow));
     }
-
-    Widget bar(double frac, Color fill) {
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(99),
-        child: SizedBox(
-          height: tall ? 5.0 : 4.0,
-          child: DecoratedBox(
-            decoration: BoxDecoration(color: fg.withValues(alpha: 0.12)),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: FractionallySizedBox(
-                widthFactor: frac.clamp(0.0, 1.0),
-                child: DecoratedBox(
-                    decoration: BoxDecoration(color: fill)),
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
-    // CPU：满载提示色。常态跟强调色走（莫奈取色），≥90% 转暖红——
-    // 监视卡要让人扫一眼就知道"不对劲"。
-    final cpuFrac = cpu < 0 ? 0.0 : cpu / 100;
-    final cpuColor = cpu >= 90 ? const Color(0xFFFF7A6B) : accent;
-    final cpuRow = row('CPU',
-        valueText(cpu < 0 ? '—' : '${cpu.round()}%', cpu < 0 ? fg : cpuColor));
-
-    // 内存：窄卡只放「占用率 · 已用」，宽卡再带上总量
-    final memFrac = memTotal > 0 ? memUsed / memTotal : 0.0;
-    final memValue = narrow
-        ? '${(memFrac * 100).round()}% · ${perfFormatMem(memUsed)}'
-        : '${(memFrac * 100).round()}% · '
-            '${perfFormatMem(memUsed)} / ${perfFormatMem(memTotal)}';
-    final memRow = row('内存', valueText(memValue, fg, size: narrow ? 13 : null));
-
-    final showNet = ctx.settings['net'] != false;
-    final netRow = row(
-        '网速',
-        Row(mainAxisSize: MainAxisSize.min, children: withGaps([
-          Icon(Icons.south_rounded,
-              size: 14, color: fg.withValues(alpha: 0.45)),
-          valueText(perfFormatSpeed(down), fg, size: 12.5, weight: 600),
-          Icon(Icons.north_rounded,
-              size: 14, color: fg.withValues(alpha: 0.45)),
-          valueText(perfFormatSpeed(up), fg, size: 12.5, weight: 600),
-        ], 5, horizontal: true)));
 
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: withGaps([
-          cpuRow,
-          bar(cpuFrac, cpuColor),
-          memRow,
-          bar(memFrac, accent),
-          if (showNet) netRow,
-        ], tall ? 12 : 9),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: withGaps(children, 8),
+        ),
       ),
     );
   }
