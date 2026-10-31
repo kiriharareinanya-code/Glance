@@ -88,6 +88,41 @@ class _GaugePainter extends CustomPainter {
       old.frac != frac || old.track != track || old.fill != fill;
 }
 
+/// 显卡图标：PCIe 挡板 + 卡身 + 风扇环 + 散热孔（evenodd 挖洞）。
+/// Material 没有现成的显卡图标——developer_board 是芯片、developer_board
+/// 旁边那圈引脚容易跟 CPU 混，自己画一个 24×24 填充型的。
+class _GpuIconPainter extends CustomPainter {
+  _GpuIconPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()..fillType = PathFillType.evenOdd;
+    // 挡板（左侧竖条，上沿高出卡身一截）
+    path.addRect(const Rect.fromLTWH(2.5, 4, 2.5, 13.5));
+    // 卡身（圆角矩形）
+    path.addRRect(RRect.fromRectAndRadius(
+        const Rect.fromLTWH(6, 7, 16, 10), const Radius.circular(1.5)));
+    // 风扇（环：外圈内圈各一 oval，evenodd 挖出环形）
+    path.addOval(Rect.fromCircle(
+        center: const Offset(11.5, 12), radius: 3));
+    path.addOval(Rect.fromCircle(
+        center: const Offset(11.5, 12), radius: 1.3));
+    // 散热孔
+    path.addRect(const Rect.fromLTWH(15.5, 9.3, 5, 1.5));
+    path.addRect(const Rect.fromLTWH(15.5, 12.2, 5, 1.5));
+
+    canvas.save();
+    canvas.scale(size.shortestSide / 24);
+    canvas.drawPath(path, Paint()..color = color);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_GpuIconPainter old) => old.color != color;
+}
+
 class PerfWidget extends BuiltinController {
   PerfWidget(super.ctx);
 
@@ -168,7 +203,9 @@ class PerfWidget extends BuiltinController {
     ring = ring.clamp(40.0, 150.0);
 
     // ---- 圆环仪表单元：图标在环心偏上，占用率嵌在底部缺口 ----
-    Widget gauge(IconData icon, double pct, Color color) {
+    // [icon] 按环径自绘（Material 字体图标或自绘路径都行）。
+    Widget gauge(Widget Function(double iconSize) icon, double pct,
+        Color color) {
       return SizedBox(
         width: ring,
         height: ring,
@@ -184,8 +221,7 @@ class PerfWidget extends BuiltinController {
           ),
           Align(
             alignment: const Alignment(0, -0.15),
-            child: Icon(icon,
-                size: ring * 0.32, color: fg.withValues(alpha: 0.55)),
+            child: icon(ring * 0.32),
           ),
           Align(
             alignment: const Alignment(0, 0.64),
@@ -223,22 +259,32 @@ class PerfWidget extends BuiltinController {
     ]);
 
     // ---- 排版：CPU / 内存 / GPU / 磁盘四个仪表 + 网速 ----
+    // spaceBetween：圆环往左右两边贴（用户指定），中间留白。
+    final iconColor = fg.withValues(alpha: 0.55);
     final gauges = [
-      gauge(Icons.memory_rounded, cpu, cpu >= 90 ? hot : accent),
-      gauge(Icons.dns_rounded,
-          memTotal > 0 ? memUsed / memTotal * 100 : -1, accent),
-      gauge(Icons.developer_board_rounded, gpu, gpu >= 90 ? hot : accent),
-      gauge(Icons.storage_rounded, disk, disk >= 90 ? hot : accent),
+      gauge((s) => Icon(Icons.memory_rounded, size: s, color: iconColor),
+          cpu, cpu >= 90 ? hot : accent),
+      gauge(
+          (s) => Icon(Icons.dns_rounded, size: s, color: iconColor),
+          memTotal > 0 ? memUsed / memTotal * 100 : -1,
+          accent),
+      gauge(
+          (s) =>
+              CustomPaint(size: Size.square(s), painter: _GpuIconPainter(color: iconColor)),
+          gpu,
+          gpu >= 90 ? hot : accent),
+      gauge((s) => Icon(Icons.storage_rounded, size: s, color: iconColor),
+          disk, disk >= 90 ? hot : accent),
     ];
     Widget grid = twoCol
         ? Column(mainAxisSize: MainAxisSize.min, children: [
-            Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [gauges[0], gauges[1]]),
             const SizedBox(height: 6),
-            Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [gauges[2], gauges[3]]),
           ])
-        : Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        : Row(mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: gauges);
 
     final children = <Widget>[grid];
