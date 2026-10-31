@@ -184,3 +184,20 @@ stat 就够吃掉一帧。
 - `NativeBridge` 把回调存在 `static` 字段里，`AppRootState.dispose()` 没清，
   静态闭包会一直吊着已经销毁的 State（热重载时尤其明显）
 - `FlipSwap` 的 `duration` 改了不生效（`late final AnimationController`）
+
+## 8. 「性能」磁贴自己的开销账（2026-10-31 起）
+
+监视别人的开销，自己得先立得住。账目：
+
+- **原生侧**：每次快照 = `GetSystemTimes` + `GlobalMemoryStatusEx` +
+  `GetIfTable2`（枚举网卡取八位组计数）。三个都是微秒级内核调用，
+  差分状态存 `PerfMonitor` 实例里。**没有轮询线程**——与 smtc 同一
+  取向：没放这张卡，这条路径完全不存在；放了也只是磁贴每秒拉一次。
+- **Dart 侧**：1Hz 定时器 + 一次 MethodChannel 往返 + 一次
+  `renderWidget` 局部重绘。与时钟磁贴同一节奏，时钟本来就每秒重绘；
+  通道失败时保留上一次显示，不弹错误。
+- **刻意不做的**：GPU 占用（要 PDH 计数器，名字还本地化，复杂度
+  配不上收益）；磁盘活动（同理）；常驻采样线程（没人看也在采就是
+  纯浪费——按需拉取天然解决）。
+- 已知边界：PPPoE 拨号下 WAN Miniport 与物理网卡同时 Up，网速会
+  数两遍（见 perf_monitor.cpp 注释）。家用以太网/Wi-Fi 不受影响。

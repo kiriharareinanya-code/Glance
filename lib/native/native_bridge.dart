@@ -165,6 +165,14 @@ class NativeBridge {
           .invokeMethod<bool>('smtcControl', {'cmd': cmd, 'posMs': posMs}) ??
       false;
 
+  /// 系统性能快照：cpu（占用率 0-100，首次调用为 -1）、memUsed/memTotal
+  /// （字节）、down/up（自上次调用以来的网速 B/s，首次或计数器回绕为 -1）。
+  ///
+  /// 差分在原生侧算（见 runner/perf_monitor.h），单次调用只有几个内核
+  /// API。返回 null 表示通道调用失败（极少），调用方保持上一次的显示。
+  static Future<Map<String, Object?>?> perfSnapshot() =>
+      _channel.invokeMapMethod<String, Object?>('getPerfSnapshot');
+
   /// 启动幕布的加载进度。ready/total 是"已就绪的卡片数 / 总卡片数"。
   static Future<void> splashProgress(int ready, int total) =>
       _channel.invokeMethod<void>(

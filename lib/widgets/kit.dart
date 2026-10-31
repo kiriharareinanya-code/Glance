@@ -99,6 +99,8 @@ IconData iconDataFor(String? name) => switch (name) {
       'thermostat' => Icons.thermostat_outlined,
       'air' => Icons.air,
       'settings' => Icons.settings,
+      // 性能磁贴：仪表盘语义
+      'speed' => Icons.speed_rounded,
       // 媒体控制
       'play' => Icons.play_arrow_rounded,
       'pause' => Icons.pause_rounded,

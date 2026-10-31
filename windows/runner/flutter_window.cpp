@@ -20,6 +20,7 @@
 #include "desktop_capture.h"
 #include "hit_region.h"
 #include "view_window.h"
+#include "perf_monitor.h"
 #include "smtc.h"
 #include "splash_window.h"
 #include "utils.h"
@@ -432,6 +433,13 @@ void HandleMethodCall(
     }
     Smtc::Instance().Start();
     result->Success(flutter::EncodableValue(Smtc::Instance().Control(cmd, pos)));
+    return;
+  }
+
+  if (call.method_name() == "getPerfSnapshot") {
+    // 「性能」磁贴每秒拉一次。差分状态在 PerfMonitor 实例里，这里无状态。
+    result->Success(
+        flutter::EncodableValue(PerfMonitor::Instance().Snapshot()));
     return;
   }
 

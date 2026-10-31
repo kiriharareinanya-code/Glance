@@ -172,6 +172,24 @@ const List<BuiltinSpec> kBuiltinSpecs = [
       },
     ],
   ),
+  BuiltinSpec(
+    id: 'perf',
+    name: '性能',
+    version: '1.0.0',
+    description: 'CPU、内存与网速，每秒刷新，原生差分零轮询开销',
+    icon: 'speed',
+    sizes: ['2x2', '3x2', '4x2', '3x3'],
+    defaultSize: '3x2',
+    settings: [
+      {
+        'key': 'net',
+        'type': 'boolean',
+        'label': '显示网速',
+        'desc': '只看 CPU 和内存的话关掉能再省一点重绘',
+        'default': true
+      },
+    ],
+  ),
 ];
 
 /// 按 id 查找；找不到返回 null（放置过的组件不可能出现这种情况，

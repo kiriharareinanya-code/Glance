@@ -7,6 +7,7 @@ library;
 import 'builtin/basic.dart';
 import 'builtin/calendar.dart';
 import 'builtin/lyrics.dart';
+import 'builtin/perf.dart';
 import 'builtin/weather.dart';
 import 'context.dart';
 import 'spec.dart';
@@ -36,6 +37,8 @@ BuiltinController createBuiltinController(String id, WidgetContext ctx) {
       return CalendarWidget(ctx);
     case 'lyrics':
       return LyricsWidget(ctx);
+    case 'perf':
+      return PerfWidget(ctx);
     default:
       throw ArgumentError('未知内置组件：$id');
   }
