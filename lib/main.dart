@@ -24,7 +24,7 @@ import 'ui/app_root.dart';
 import 'ui/panel_app.dart';
 
 Future<void> main(List<String> args) async {
-  // 【临时诊断】性能探针在 _bootstrap 里挂：它要用 SchedulerBinding，
+  // 性能探针在 _bootstrap 里挂（--verbose 才开）：它要用 SchedulerBinding，
   // 而 binding 必须在 ensureInitialized 之后才存在——放这里调会直接抛
   // "Binding has not yet been initialized"，而这一行又在 guarded Zone 之外，
   // 异常会把整个 main 打断（表现为程序起不来、日志也不生成）。
@@ -62,10 +62,12 @@ Future<void> _bootstrap(List<String> args) async {
   imageCache.maximumSizeBytes = 35 << 20; // 35 MiB
   Log.i('app', '图片缓存上限: ${imageCache.maximumSizeBytes >> 20} MiB');
 
-  PerfProbe.start();  // 【临时诊断】每 3 秒 dump 帧耗时与构建次数
   // --verbose：把 debug 级日志也打出来（贴到文件里），排查用。
   // 顺带把总开关打开——否则级别调了也没地方写，参数会显得像没生效。
   if (args.contains('--verbose')) {
+    // 性能探针跟着 --verbose 开：每 3 秒 dump 帧耗时与构建次数，排查性能用。
+    // 平时不开——日志总开关关着，dump 出来也没地方写，白采。
+    PerfProbe.start();
     Log.setEnabled(true);
     Log.setLevel(LogLevel.debug);
   }

@@ -1,6 +1,6 @@
-///
-///
-///
+/// 歌词模块的 HTTP 层：所有 Provider 的请求都从这里走（见 web/base_api.dart），
+/// 不直接摸 package:http——换一个 [LyricsHttpClient] 实现就能整体切代理，
+/// 各 Provider 不用动（见 web/proxy.dart）。
 library;
 
 import 'dart:async';
@@ -59,7 +59,7 @@ abstract class LyricsHttpClient {
   });
 }
 
-///
+/// package:http 的默认实现：直连，可选配代理与代理凭据（Proxy.setProxy 用）。
 class DirectLyricsHttpClient implements LyricsHttpClient {
   DirectLyricsHttpClient({
     http.Client? client,
@@ -114,7 +114,9 @@ class DirectLyricsHttpClient implements LyricsHttpClient {
     }
 
     final streamed = await _client.send(request).timeout(timeout);
-    final res = await http.Response.fromStream(streamed);
+    // 上面的 timeout 罩到 send 返回（响应头到齐）为止；body 是流式读的，
+    // 对端把 body 吊住时那里已经交卷。这里再兜一层，最坏两段各 timeout。
+    final res = await http.Response.fromStream(streamed).timeout(timeout);
     return LyricsHttpResponse(
       statusCode: res.statusCode,
       body: utf8.decode(res.bodyBytes, allowMalformed: true),

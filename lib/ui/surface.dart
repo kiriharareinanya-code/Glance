@@ -19,7 +19,7 @@ import 'package:flutter/material.dart';
 import '../core/grid.dart';
 import '../core/hit.dart';
 import '../core/logger.dart';
-import '../core/perf_probe.dart';  // 【临时诊断】
+import '../core/perf_probe.dart';  // --verbose 时的性能探针
 import '../core/snap.dart' as snap;
 import '../model/card.dart';
 import '../model/settings.dart';
