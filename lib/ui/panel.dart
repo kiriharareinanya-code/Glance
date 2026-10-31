@@ -13,6 +13,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -1520,8 +1521,10 @@ class _ControlPanelState extends State<ControlPanel> {
         ),
         Button(
           onPressed: () async {
-            final result = await FilePicker.pickFiles(type: FileType.image);
-            final path = result?.files.single.path;
+            final picked = await FilePicker.pickFiles(type: FileType.image);
+            // 13.x：取消时返回空列表，不再是 null
+            if (picked.isEmpty) return;
+            final path = picked.single.path;
             if (path == null) return;
             final dir = Directory(p.join(widget.store.dir, 'bg'));
             await dir.create(recursive: true);
@@ -2365,14 +2368,16 @@ class _ControlPanelState extends State<ControlPanel> {
       String two(int v) => v.toString().padLeft(2, '0');
       final name = 'glance-backup-${stamp.year}${two(stamp.month)}'
           '${two(stamp.day)}-${two(stamp.hour)}${two(stamp.minute)}.json';
-      final path = await FilePicker.saveFile(
+      // 13.x 起由插件自己把 bytes 写进所选文件，返回的是已保存文件的 Uri
+      final uri = await FilePicker.saveFile(
         dialogTitle: '导出布局备份',
         fileName: name,
-        type: FileType.custom,
-        allowedExtensions: ['json'],
+        mimeType: 'application/json',
+        bytes: utf8.encode(widget.store.encodeConfig(widget.state)),
       );
-      if (path == null) return; // 用户取消
-      await File(path).writeAsString(widget.store.encodeConfig(widget.state));
+      if (uri == null) return; // 用户取消
+      // Windows 上是 file:// URI；别的 scheme（理论上到不了）就原样显示
+      final path = uri.scheme == 'file' ? uri.toFilePath() : uri.toString();
       Log.i('panel', '导出备份 ${widget.state.cards.length} 张卡片 -> $path');
       if (!mounted) return;
       setState(() {
@@ -2391,13 +2396,15 @@ class _ControlPanelState extends State<ControlPanel> {
 
   Future<void> _importBackup() async {
     try {
-      final res = await FilePicker.pickFiles(
+      final picked = await FilePicker.pickFiles(
         dialogTitle: '选择要导入的备份',
         type: FileType.custom,
         allowedExtensions: ['json'],
       );
-      final path = res?.files.single.path;
-      if (path == null) return; // 用户取消
+      // 13.x：取消时返回空列表，不再是 null
+      if (picked.isEmpty) return; // 用户取消
+      final path = picked.single.path;
+      if (path == null) return;
 
       // 先解析再问，别让用户确认完才发现文件是坏的
       final incoming = widget.store.decodeConfig(await File(path).readAsString());
