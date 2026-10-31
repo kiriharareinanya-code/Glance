@@ -123,6 +123,10 @@ jobs:
       - name: Analyze
         run: flutter analyze --no-pub
 
+      # 歌词模块的移植契约（出处注释 / 依赖白名单 / 关键方法签名 / LICENSE）
+      - name: Check contracts
+        run: python tool/check_contracts.py
+
       # gen / live 两类测试默认 skip（生成素材图 + 联网端到端），见 README。
       - name: Test
         run: flutter test --no-pub

@@ -35,7 +35,7 @@ HOST_FILES = {
 }
 # 允许的 import（按前缀匹配，允许 `package:x/y.dart` 这样的深层导入）
 ALLOWED_DART = ("dart:core", "dart:async", "dart:convert", "dart:math", "dart:io",
-                "dart:typed_data", "dart:collection")
+                "dart:typed_data", "dart:collection", "dart:isolate")
 ALLOWED_PKG = ("package:http", "package:xml", "package:crypto", "package:pointycastle")
 # §3.6 点名不许改的方法
 REQUIRED = {

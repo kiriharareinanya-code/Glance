@@ -339,8 +339,10 @@ C# 里 8 个源各自有 `namespace ...Providers.Web.Netease { public class Api 
 16. 文件级：一个 C# 文件 → 一个 Dart 文件（同名 snake_case）。
     一个 C# 文件里有多个类 → 全部放进同一个 Dart 文件（Dart 允许）。
 17. 每个 Dart 文件顶部：出处注释 + `library;`（需要时）+ 注释保留中文原文。
-18. `lib/lyrics/**` **不得 import Flutter**（`package:flutter/*`）。只用 `dart:core|async|convert|math|io|typed_data`
-    和 `package:http`、`package:xml`。这样 `flutter test` 与将来的纯 Dart 复用都不受限。
+18. `lib/lyrics/**` **不得 import Flutter**（`package:flutter/*`）。只用 `dart:core|async|convert|math|io|typed_data|collection|isolate`
+    和 `package:http`、`package:xml`、`package:crypto`、`package:pointycastle`。这样 `flutter test` 与将来的纯 Dart 复用都不受限。
+    `dart:isolate` 是为 QRC 的 3DES 解密放开的：百毫秒级纯 Dart 计算要挪出调用 isolate，
+    用 `Isolate.run`（Flutter 的 `compute` 在现代实现里就是它，但那得 import Flutter）。
 
 ## 5. 验收（每个 worker 自己先过一遍）
 

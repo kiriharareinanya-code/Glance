@@ -6,9 +6,8 @@
 library;
 
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
-
-import 'package:flutter/foundation.dart' show compute;
 import 'package:xml/xml.dart';
 
 import '../../../decrypters/qrc/decrypter.dart';
@@ -333,11 +332,13 @@ class Api extends BaseApi {
       String decompressText;
       try {
         // PERF: 3DES is ~100-400 ms of pure Dart for a 20-80 kB payload, all
-        // of it on the UI isolate. `decryptQrcLyrics` is top-level and pure, so
-        // it ships to a worker isolate. `compute` forwards the thrown exception
-        // verbatim (verified: FormatException / RangeError / ArgumentError all
-        // survive the boundary), so the null/error handling below is unchanged.
-        decompressText = await compute(decryptQrcLyrics, value) ?? '';
+        // of it on the calling isolate. `decryptQrcLyrics` is top-level and
+        // pure, so it ships to a worker isolate. Isolate.run forwards the
+        // thrown exception verbatim (verified: FormatException / RangeError /
+        // ArgumentError all survive the boundary), so the null/error handling
+        // below is unchanged. 用 dart:isolate 而非 Flutter 的 compute：歌词
+        // 模块按契约（check_contracts.py §4.18）保持零 Flutter 依赖。
+        decompressText = await Isolate.run(() => decryptQrcLyrics(value)) ?? '';
       } on FormatException {
         if (TypeHelper.isLyricsType(value, LyricsTypes.lrc)) {
           decompressText = value;
