@@ -43,6 +43,9 @@ class FlutterWindow : public Win32Window {
   // 通知 Dart 某个次级窗口已在原生侧隐藏（例如 Alt+F4 / 任务栏关闭）。
   void NotifyWindowHidden(const std::string& key);
 
+  // 检查桌面带 Z 序并同步桌面遮挡可见性（WinEvent 回调与看门狗定时器共用）。
+  void CheckDesktopBand(HWND hwnd);
+
  protected:
   // Win32Window:
   bool OnCreate() override;
@@ -77,6 +80,9 @@ class FlutterWindow : public Win32Window {
 
   // 当前是否有任意磁贴部分露出在桌面（未被前台不透明窗口 100% 遮挡）。
   bool desktop_visible_ = true;
+
+  // 监听前景切换（Win+D 等），触发毫秒级桌面带 Z 序核查。
+  HWINEVENTHOOK foreground_hook_ = nullptr;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

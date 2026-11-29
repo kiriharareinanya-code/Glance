@@ -54,6 +54,7 @@ std::vector<TileWindow*>& IdlePool() {
 
 bool TileWindow::topmost_ = false;
 bool TileWindow::revealed_ = false;
+bool TileWindow::lifting_above_band_ = false;
 
 void TileWindow::SetTopmostMode(bool topmost) {
   topmost_ = topmost;
@@ -125,8 +126,35 @@ void TileWindow::Release(const std::string& card_id) {
 
 void TileWindow::RevealAll() {
   revealed_ = true;
-  for (auto& kv : ActiveTiles()) {
-    kv.second->ShowNoActivate();
+  auto& active = ActiveTiles();
+  std::vector<HWND> to_show;
+  to_show.reserve(active.size());
+  for (auto& kv : active) {
+    HWND h = kv.second->hwnd_;
+    if (h && !::IsWindowVisible(h)) {
+      to_show.push_back(h);
+    }
+  }
+  if (!to_show.empty()) {
+    HDWP hdwp = ::BeginDeferWindowPos(static_cast<int>(to_show.size()));
+    for (HWND h : to_show) {
+      if (!hdwp) break;
+      hdwp = ::DeferWindowPos(
+          hdwp, h, nullptr, 0, 0, 0, 0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+              SWP_SHOWWINDOW);
+    }
+    if (!hdwp || !::EndDeferWindowPos(hdwp)) {
+      for (HWND h : to_show) {
+        ::ShowWindow(h, SW_SHOWNOACTIVATE);
+      }
+    }
+  }
+  for (auto& kv : active) {
+    if (kv.second->controller_) {
+      FlutterDesktopViewControllerForceRedraw(
+          static_cast<FlutterDesktopViewControllerRef>(kv.second->controller_));
+    }
   }
 }
 
@@ -162,12 +190,30 @@ bool TileWindow::KeepAllAboveDesktopBand() {
   }
   if (below_band.empty()) return false;
 
-  const HWND above_band = ::GetWindow(band, GW_HWNDPREV);
+  const HWND raw_above = ::GetWindow(band, GW_HWNDPREV);
+  const HWND insert_after = raw_above ? raw_above : HWND_TOP;
+  struct LiftGuard {
+    LiftGuard() { lifting_above_band_ = true; }
+    ~LiftGuard() { lifting_above_band_ = false; }
+  } guard;
+
   bool lifted = false;
+  HDWP hdwp = ::BeginDeferWindowPos(static_cast<int>(below_band.size()));
   for (HWND h : below_band) {
-    if (::SetWindowPos(h, above_band, 0, 0, 0, 0,
-                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
-      lifted = true;
+    if (!hdwp) break;
+    hdwp = ::DeferWindowPos(
+        hdwp, h, insert_after, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+  }
+  if (hdwp && ::EndDeferWindowPos(hdwp)) {
+    lifted = true;
+  } else {
+    for (HWND h : below_band) {
+      if (::SetWindowPos(
+              h, insert_after, 0, 0, 0, 0,
+              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING)) {
+        lifted = true;
+      }
     }
   }
   return lifted;
@@ -247,7 +293,7 @@ LRESULT TileWindow::Handle(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       if (topmost_) {
         pos->hwndInsertAfter = HWND_TOPMOST;
         pos->flags &= ~SWP_NOZORDER;
-      } else {
+      } else if (!lifting_above_band_) {
         HWND above_band = nullptr;
         const HWND band = FindDesktopBand();
         if (band) above_band = ::GetWindow(band, GW_HWNDPREV);

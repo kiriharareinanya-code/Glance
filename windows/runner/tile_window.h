@@ -74,6 +74,7 @@ class TileWindow {
 
   static bool topmost_;
   static bool revealed_;
+  static bool lifting_above_band_;
 };
 
 #endif  // RUNNER_TILE_WINDOW_H_

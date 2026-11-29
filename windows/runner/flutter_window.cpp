@@ -53,6 +53,25 @@ constexpr UINT kRevealFallbackMs = 8000;
 // 来的时候它也应该在。正常状态下桌面带在最底，定时器什么都不做。
 constexpr UINT_PTR kDesktopBandWatchTimer = 4;
 constexpr UINT kDesktopBandWatchMs = 1000;
+constexpr UINT_PTR kDesktopBandFastCheckTimer = 5;
+constexpr UINT kDesktopBandFastCheckMs = 40;
+
+void CALLBACK ForegroundWinEventProc(HWINEVENTHOOK,
+                                     DWORD event,
+                                     HWND,
+                                     LONG,
+                                     LONG,
+                                     DWORD,
+                                     DWORD) {
+  if (event != EVENT_SYSTEM_FOREGROUND) return;
+  FlutterWindow* self = FlutterWindow::instance();
+  if (!self) return;
+  HWND main_hwnd = self->GetHandle();
+  if (!main_hwnd) return;
+  self->CheckDesktopBand(main_hwnd);
+  ::SetTimer(main_hwnd, kDesktopBandFastCheckTimer, kDesktopBandFastCheckMs,
+             nullptr);
+}
 
 // 开机自启走 HKCU 的 Run 键：不需要管理员权限，也不用装计划任务。
 constexpr const wchar_t kRunKeyPath[] =
@@ -1298,6 +1317,10 @@ bool FlutterWindow::OnCreate() {
   // 桌面带看门狗，程序全生命周期都开着：磁贴必须跟桌面待在一起，"显示
   // 桌面"时也不能被壁纸和图标盖住（见 kDesktopBandWatchTimer 注释）。
   SetTimer(hwnd, kDesktopBandWatchTimer, kDesktopBandWatchMs, nullptr);
+  foreground_hook_ = ::SetWinEventHook(
+      EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+      ForegroundWinEventProc, 0, 0,
+      WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
   // Flutter can complete the first frame before the "show window" callback is
   // registered. The following call ensures a frame is pending to ensure the
@@ -1308,11 +1331,33 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (foreground_hook_) {
+    ::UnhookWinEvent(foreground_hook_);
+    foreground_hook_ = nullptr;
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
 
   Win32Window::OnDestroy();
+}
+
+void FlutterWindow::CheckDesktopBand(HWND hwnd) {
+  if (TileWindow::KeepAllAboveDesktopBand()) {
+    Log("显示桌面：磁贴窗口已抬回桌面带之上");
+  }
+  if (::IsWindowVisible(hwnd) && KeepAboveDesktopBand(hwnd)) {
+    Log("显示桌面：磁贴已抬回桌面带之上");
+  }
+  const bool vis = !AreCardsOccluded(hwnd);
+  if (vis != desktop_visible_) {
+    desktop_visible_ = vis;
+    if (method_channel_) {
+      method_channel_->InvokeMethod(
+          "desktopVisibility",
+          std::make_unique<flutter::EncodableValue>(vis));
+    }
+  }
 }
 
 LRESULT
@@ -1352,21 +1397,12 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   // 桌面带看门狗：磁贴必须跟桌面待在一起，同时检测卡片是否被全屏/前景窗口完全遮挡
   if (message == WM_TIMER && wparam == kDesktopBandWatchTimer) {
-    if (TileWindow::KeepAllAboveDesktopBand()) {
-      Log("显示桌面：磁贴窗口已抬回桌面带之上");
-    }
-    if (::IsWindowVisible(hwnd) && KeepAboveDesktopBand(hwnd)) {
-      Log("显示桌面：磁贴已抬回桌面带之上");
-    }
-    const bool vis = !AreCardsOccluded(hwnd);
-    if (vis != desktop_visible_) {
-      desktop_visible_ = vis;
-      if (method_channel_) {
-        method_channel_->InvokeMethod(
-            "desktopVisibility",
-            std::make_unique<flutter::EncodableValue>(vis));
-      }
-    }
+    CheckDesktopBand(hwnd);
+    return 0;
+  }
+  if (message == WM_TIMER && wparam == kDesktopBandFastCheckTimer) {
+    ::KillTimer(hwnd, kDesktopBandFastCheckTimer);
+    CheckDesktopBand(hwnd);
     return 0;
   }
 

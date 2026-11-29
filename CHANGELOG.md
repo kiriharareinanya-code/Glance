@@ -1,5 +1,13 @@
 # 更新日志
 
+## [0.2.0.146] - 2026-11-29
+
+### 🐛 修复与优化
+
+- **修复 `Win+D` 返回桌面时磁贴逐个显现与 1 秒延迟的问题**
+  - 使用 Win32 `BeginDeferWindowPos` / `EndDeferWindowPos` + `lifting_above_band_` 批量守卫标志替代逐窗抬升，避免后续磁贴在 `WM_WINDOWPOSCHANGING` 中被重新压回 `HWND_BOTTOM`，实现全桌面磁贴原子级同步抬升与揭幕。
+  - 通过 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 监听前景窗口切换事件并辅以 `40ms` 快速复检，替代原先仅靠 1 秒看门狗定时器的被动轮询，按下 `Win+D` 瞬间立即同步显现。
+
 ## [0.2.0.144] - 2026-11-29
 
 ### ✨ 新增功能
