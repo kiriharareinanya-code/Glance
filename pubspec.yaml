@@ -1,5 +1,5 @@
 name: vectra
-description: "A new Flutter project."
+description: "Glance: Windows desktop tiles for time, weather, calendar, tasks, lyrics and performance."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -52,6 +52,8 @@ dependencies:
   crypto: ^3.0.6
   # AES-128-ECB：同上，eapi 请求体加密。MIT 协议，纯 Dart 实现。
   pointycastle: ^4.0.0
+  # Pixel / Android 12+ Material You 莫奈取色与 HCT 动态配色（原为 Flutter 传递依赖，现显式声明）
+  material_color_utilities: ^0.13.0
 
 dev_dependencies:
   flutter_test:
@@ -82,6 +84,9 @@ flutter:
     - family: TsukushiBMaru
       fonts:
         - asset: assets/fonts/tsukushi_b_maru.ttf
+
+  shaders:
+    - shaders/liquid_glass.frag
 
   # The following line ensures that the Material Icons font is
   # included with your application, so that you can use the icons in

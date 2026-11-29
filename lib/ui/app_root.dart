@@ -4,11 +4,14 @@
 /// 所以这个窗口现在只干一件事：画磁贴、沉在 Z 序最底、只在卡片上接收输入。
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
 import 'package:tray_manager/tray_manager.dart';
 
 import '../core/grid.dart';
@@ -21,7 +24,9 @@ import '../native/native_bridge.dart';
 import '../widgets/spec.dart';
 import '../widgets/builtin_card_body.dart';
 import '../store/store.dart';
+import 'guides.dart';
 import 'panel_app.dart';
+import 'tile_card_host.dart';
 import 'wallpaper.dart';
 import 'surface.dart';
 
@@ -31,6 +36,7 @@ class AppRoot extends StatefulWidget {
     required this.state,
     required this.store,
     this.openPanel = false,
+    this.tileRegistry,
   });
 
   final AppState state;
@@ -38,6 +44,9 @@ class AppRoot extends StatefulWidget {
 
   /// 启动即打开面板（--panel），供验证与自检使用
   final bool openPanel;
+
+  /// 非空时启用每张卡片独立原生小窗（多视图）模式；测试环境传 null 沿用单画布 DesktopSurface。
+  final TileViewRegistry? tileRegistry;
 
   @override
   State<AppRoot> createState() => AppRootState();
@@ -78,16 +87,152 @@ class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObser
   /// 本次推迟是否已经记过日志。避免重试期间把日志刷爆。
   bool _deferredLogged = false;
 
+  /// Windows 桌面图标矩形与桌面网格（窗口逻辑像素）。
+  List<snap.Rect> _desktopIcons = const [];
+  snap.DesktopGrid? _desktopGrid;
+  bool _lastAvoidIcons = true;
+  bool _lastAlignGrid = false;
+
+  /// 卡片设置指纹签名：仅在设置内容改变时更新组件 key，避免每次 build 都 jsonEncode。
+  static final Map<String, ({int refHash, String sig})> _settingsSigCache = {};
+
+  String _settingsSig(WidgetCard card) {
+    final h = Object.hashAllUnordered(
+      card.settings.entries.map((e) => Object.hash(e.key, e.value)),
+    );
+    final hit = _settingsSigCache[card.id];
+    if (hit != null && hit.refHash == h) return hit.sig;
+    final sig = jsonEncode(card.settings);
+    _settingsSigCache[card.id] = (refHash: h, sig: sig);
+    return sig;
+  }
+
+  List<snap.Rect> get desktopIcons => _desktopIcons;
+  snap.DesktopGrid? get desktopGrid => _desktopGrid;
+  ({int x, int y, int w, int h, int dpi})? get lastWindowRect => _lastWindowRect;
+  double get effectiveDpr =>
+      _authoritativeDpr ??
+      (mounted ? MediaQuery.of(context).devicePixelRatio : 1.0);
+  Size get desktopBounds => mounted ? MediaQuery.of(context).size : Size.zero;
+
+  Future<void> refreshDesktopLayout() => _refreshDesktopLayout();
+
+  bool _syncingTiles = false;
+  bool _resyncTilesQueued = false;
+
+  Future<void> _syncTileWindows() async {
+    final registry = widget.tileRegistry;
+    if (registry == null || !mounted) return;
+    if (_syncingTiles) {
+      _resyncTilesQueued = true;
+      return;
+    }
+    _syncingTiles = true;
+    try {
+      do {
+        _resyncTilesQueued = false;
+        await _doSyncTileWindows(registry);
+      } while (_resyncTilesQueued && mounted);
+    } finally {
+      _syncingTiles = false;
+    }
+  }
+
+  Future<void> _doSyncTileWindows(TileViewRegistry registry) async {
+    if (!mounted) return;
+    final wr = _lastWindowRect;
+    final dpr = effectiveDpr;
+    final vx = wr?.x ?? 0;
+    final vy = wr?.y ?? 0;
+    final s = widget.state.settings;
+    final cards = List<WidgetCard>.of(widget.state.cards);
+    final aliveIds = {for (final c in cards) c.id};
+
+    final removed =
+        registry.activeCardIds.where((id) => !aliveIds.contains(id)).toList();
+    for (final id in removed) {
+      registry.release(id);
+      await NativeBridge.tileRelease(id);
+    }
+
+    var changed = removed.isNotEmpty;
+    for (final card in cards) {
+      final size = card.pxSize(s.gridCell, s.gridGap);
+      final px = vx + (card.x * dpr).round();
+      final py = vy + (card.y * dpr).round();
+      final pw = (size.w * dpr).round().clamp(1, 16384);
+      final ph = (size.h * dpr).round().clamp(1, 16384);
+      final pr = (s.cardRadius * dpr).round();
+
+      if (registry.hasActive(card.id)) {
+        registry.updatePos(card.id, Offset(card.x, card.y));
+        await NativeBridge.tileUpdateBounds(
+          id: card.id,
+          x: px,
+          y: py,
+          w: pw,
+          h: ph,
+          radius: pr,
+        );
+      } else {
+        final engineId = ui.PlatformDispatcher.instance.engineId;
+        if (engineId == null) continue;
+        final viewId = await NativeBridge.tileAcquire(
+          id: card.id,
+          engineId: engineId,
+          x: px,
+          y: py,
+          w: pw,
+          h: ph,
+          radius: pr,
+        );
+        if (viewId < 0 || !mounted) continue;
+        ui.FlutterView? view;
+        for (var i = 0; i < 40; i++) {
+          for (final v in ui.PlatformDispatcher.instance.views) {
+            if (v.viewId == viewId) {
+              view = v;
+              break;
+            }
+          }
+          if (view != null) break;
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+        }
+        if (view != null && mounted) {
+          registry.activate(card.id, view, Offset(card.x, card.y));
+          changed = true;
+        }
+      }
+    }
+
+    if (mounted && (changed || cards.isNotEmpty)) {
+      registry.notifyChanged();
+    }
+  }
+
   /// 上一次真正重抓过壁纸时的那组设置。见 [_loadWallpaper]。
-  ({String material, int liveMs, double blur, bool autoColor, bool autoFg})?
-      _lastWallpaperSig;
+  ({
+    String material,
+    int liveMs,
+    double blur,
+    double sat,
+    bool autoColor,
+    bool autoFg,
+    bool panelMonet,
+  })? _lastWallpaperSig;
+  Timer? _wallpaperDebounce;
+  StreamSubscription<FileSystemEvent>? _wallpaperWatchSub;
 
   @override
   void initState() {
     super.initState();
+    _lastAvoidIcons = widget.state.settings.avoidDesktopIcons;
+    _lastAlignGrid = widget.state.settings.alignDesktopGrid;
     trayManager.addListener(this);
     // 显示器插拔：native 已重摆窗口，这里迁移卡片、刷壁纸
     NativeBridge.onDisplayChanged(_onDisplayChanged);
+    NativeBridge.onWallpaperChanged(_onWallpaperChanged);
+    _startWallpaperWatcher();
     // Flutter 度量变化（dpr / 窗口尺寸）：这是"可以安全对账"的准确时刻。
     // 之前靠固定延时去猜，猜早了就在旧 dpr 上换算位置，还把错的存了盘。
     WidgetsBinding.instance.addObserver(this);
@@ -108,8 +253,50 @@ class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObser
     // native 把回调存在 static 字段里，不清的话这个闭包会连着 _surfaceKey
     // 一起把已经 dispose 的 State 一直吊住（热重载时尤其明显）。
     NativeBridge.onDisplayChanged(null);
+    NativeBridge.onWallpaperChanged(null);
+    _wallpaperDebounce?.cancel();
+    _wallpaperWatchSub?.cancel();
     Wallpaper.stop();
     super.dispose();
+  }
+
+  void _startWallpaperWatcher() {
+    try {
+      final appData = Platform.environment['APPDATA'];
+      if (appData == null || appData.isEmpty) return;
+      final themesDir =
+          Directory(p.join(appData, 'Microsoft', 'Windows', 'Themes'));
+      if (!themesDir.existsSync()) return;
+      _wallpaperWatchSub = themesDir
+          .watch(
+            events: FileSystemEvent.create |
+                FileSystemEvent.modify |
+                FileSystemEvent.move,
+          )
+          .listen(
+            (event) {
+              if (p.basename(event.path).toLowerCase() ==
+                  'transcodedwallpaper') {
+                _onWallpaperChanged();
+              }
+            },
+            onError: (_) {},
+          );
+    } catch (e) {
+      Log.w('wallpaper', '启动壁纸目录监听失败: $e');
+    }
+  }
+
+  void _onWallpaperChanged() {
+    if (!mounted) return;
+    _wallpaperDebounce?.cancel();
+    _wallpaperDebounce = Timer(const Duration(milliseconds: 350), () {
+      if (!mounted) return;
+      Log.i('wallpaper', '检测到系统壁纸变更，自动刷新壁纸模糊与取色');
+      Wallpaper.invalidateWallpaperPath();
+      _lastWallpaperSig = null;
+      _loadWallpaper();
+    });
   }
 
   /// 毛玻璃用的是预模糊壁纸，不是系统材质 —— 系统材质按整个窗口矩形绘制，
@@ -124,8 +311,9 @@ class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObser
     // 取色是刷新链路上最贵的一环，两个开关都关着时算出来没人读——在这里
     // 一次性告诉 Wallpaper 该不该算，别让它每帧白烧。面板改设置会走
     // onPanelChanged 再进这里，所以开关一切换就能同步上。
-    Wallpaper.colorExtraction =
-        s.autoColorFromWallpaper || s.autoForegroundFromWallpaper;
+    Wallpaper.colorExtraction = s.autoColorFromWallpaper ||
+        s.autoForegroundFromWallpaper ||
+        s.panelScheme == 'monet';
 
     // 只要这组"壁纸相关"的设置没动，就别重抓。
     //
@@ -134,12 +322,20 @@ class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObser
     // 都触发，滑块松手 260ms 后）会无条件调它——于是"改网格间距"、"改吸附
     // 阈值"、"改侧栏宽度"这些跟壁纸八竿子打不着的操作，也会白抓一次整屏，
     // 表现就是松手后面板卡住一下。
+    final mica = s.material == 'mica';
+    final sat = mica
+        ? ((1.0 - 0.45 * s.glassTint.clamp(0.0, 1.0)) * 20).round() / 20.0
+        : 1.0;
+    final blurSigma = s.glassBlur;
+
     final sig = (
       material: s.material,
       liveMs: s.liveRefreshMs,
       blur: s.glassBlur,
+      sat: sat,
       autoColor: s.autoColorFromWallpaper,
       autoFg: s.autoForegroundFromWallpaper,
+      panelMonet: s.panelScheme == 'monet',
     );
     if (sig == _lastWallpaperSig) return;
     _lastWallpaperSig = sig;
@@ -148,23 +344,15 @@ class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObser
     Log.i('wallpaper', '刷新壁纸链路: 取色开关 color=${s.autoColorFromWallpaper} '
         'fg=${s.autoForegroundFromWallpaper} → extraction='
         '${Wallpaper.colorExtraction} 材质=${s.material}');
-    if (s.material == 'opaque') {
-      Wallpaper.stop();
-      return;
-    }
     if (!mounted) return;
-    final mica = s.material == 'mica';
     Wallpaper.startAutoRefresh(
       MediaQuery.of(context).size,
       // 云母是静态材质：真正的 Windows 云母只跟壁纸走，窗口在它上面移动时
       // 底子不变。所以这里不跟随动态壁纸刷新，也就没有那份持续开销。
       ms: mica ? 0 : s.liveRefreshMs,
-      // 再糊一档，让轮廓彻底化开，接近云母那种"看不出原图"的底子
-      sigma: mica ? s.glassBlur * 1.8 : s.glassBlur,
-      // 去饱和是云母和亚克力观感上最大的区别
-      // 0.35 太狠，壁纸被去成死灰，叠上深色后整张卡片又灰又闷。
-      // 0.55 保留一点色相——云母的质感来自带壁纸色相的深色，不是纯灰。
-      saturation: mica ? 0.55 : 1.0,
+      sigma: blurSigma,
+      // 云母的去饱和度随 glassTint 联动：100% 透明时不去色，避免发灰。
+      saturation: sat,
     );
   }
 
@@ -423,8 +611,106 @@ class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObser
       // 这跟"设置有没有改"无关，所以先把记账抹掉，别让 [_loadWallpaper] 短路。
       _lastWallpaperSig = null;
       _loadWallpaper();
+      await _refreshDesktopLayout(adjustExisting: true);
+      await _syncTileWindows();
     } catch (e) {
       Log.w('app', '显示器适配失败: $e');
+    }
+  }
+
+  /// 查询 Windows 桌面图标与桌面网格并换算为窗口逻辑坐标。
+  /// [adjustExisting] 为 true 时，按当前开关将与图标重叠或未贴齐网格的卡片就近移开。
+  Future<void> _refreshDesktopLayout({bool adjustExisting = false}) async {
+    try {
+      final layout = await NativeBridge.getDesktopLayout();
+      if (!mounted || layout == null) return;
+      final wr = _lastWindowRect;
+      final dpr = _authoritativeDpr;
+      if (wr == null || dpr == null) return;
+
+      final nextIcons = <snap.Rect>[
+        for (final rc in layout.icons)
+          snap.Rect(
+            (rc.x - wr.x) / dpr,
+            (rc.y - wr.y) / dpr,
+            rc.w / dpr,
+            rc.h / dpr,
+          ),
+      ];
+      final nextGrid = (layout.gridW > 0 && layout.gridH > 0)
+          ? snap.DesktopGrid(
+              originX: (layout.originX - wr.x) / dpr,
+              originY: (layout.originY - wr.y) / dpr,
+              stepX: layout.gridW / dpr,
+              stepY: layout.gridH / dpr,
+            )
+          : null;
+
+      final iconsChanged = nextIcons.length != _desktopIcons.length;
+      _desktopIcons = nextIcons;
+      _desktopGrid = nextGrid;
+
+      final s = widget.state.settings;
+      var relocated = 0;
+      if (adjustExisting && (s.avoidDesktopIcons || s.alignDesktopGrid)) {
+        final bounds = MediaQuery.of(context).size;
+        final mons = _monitorRects();
+        final activeGrid = s.alignDesktopGrid ? _desktopGrid : null;
+
+        for (var i = 0; i < widget.state.cards.length; i++) {
+          final c = widget.state.cards[i];
+          final size = c.pxSize(s.gridCell, s.gridGap);
+          final cx = c.x + size.w / 2;
+          final cy = c.y + size.h / 2;
+          snap.Rect area = snap.Rect(0, 0, bounds.width, bounds.height);
+          for (final m in mons) {
+            if (cx >= m.rect.x &&
+                cx < m.rect.right &&
+                cy >= m.rect.y &&
+                cy < m.rect.bottom) {
+              area = m.rect;
+              break;
+            }
+          }
+
+          final obstacles = <snap.Rect>[
+            for (var j = 0; j < widget.state.cards.length; j++)
+              if (j != i)
+                snap.Rect(
+                  widget.state.cards[j].x,
+                  widget.state.cards[j].y,
+                  widget.state.cards[j].pxSize(s.gridCell, s.gridGap).w,
+                  widget.state.cards[j].pxSize(s.gridCell, s.gridGap).h,
+                ),
+            if (s.avoidDesktopIcons) ..._desktopIcons,
+          ];
+
+          final moved = snap.relocateOffObstacles(
+            snap.Rect(c.x, c.y, size.w, size.h),
+            obstacles,
+            area,
+            desktopGrid: activeGrid,
+          );
+          if (moved != null) {
+            c.x = moved.x;
+            c.y = moved.y;
+            anchorCard(c);
+            relocated++;
+          }
+        }
+      }
+
+      if (relocated > 0) {
+        widget.store.save(widget.state);
+        Log.i('app', '按桌面图标/网格调整了 $relocated 张卡片');
+      }
+      if (relocated > 0 || iconsChanged) {
+        if (mounted) setState(() => _revision++);
+        _surfaceKey.currentState?.pushRegion();
+        await _syncTileWindows();
+      }
+    } catch (e) {
+      Log.w('app', '读取桌面图标布局失败: $e');
     }
   }
 
@@ -545,14 +831,25 @@ class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObser
     NativeWindow.panel.hide();
     // 设置可能改了，让卡片按新参数重建
     setState(() => _revision++);
+    _syncTileWindows();
   }
 
   /// 面板里改了设置。和过去那个内嵌面板的 onChanged 是同一件事。
   void onPanelChanged() {
     _loadWallpaper();
+    final s = widget.state.settings;
+    final turnedOnLayout =
+        (s.avoidDesktopIcons && !_lastAvoidIcons) ||
+        (s.alignDesktopGrid && !_lastAlignGrid);
+    _lastAvoidIcons = s.avoidDesktopIcons;
+    _lastAlignGrid = s.alignDesktopGrid;
     // 面板能改卡片尺寸和网格大小，两者都会挪动卡片中心，家要跟着刷新
     _anchorAll();
     setState(() => _revision++);
+    _syncTileWindows();
+    if (turnedOnLayout) {
+      _refreshDesktopLayout(adjustExisting: true);
+    }
   }
 
   // ---------------- 卡片增删 ----------------
@@ -597,6 +894,21 @@ class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObser
     return i == null ? null : mons[i].rect;
   }
 
+  void syncOobePlugins(Set<String> selectedPluginIds) {
+    final existing = widget.state.cards.map((c) => c.pluginId).toSet();
+    final toRemove = widget.state.cards
+        .where((c) => !selectedPluginIds.contains(c.pluginId))
+        .toList();
+    for (final c in toRemove) {
+      removeCard(c);
+    }
+    for (final spec in kBuiltinSpecs) {
+      if (selectedPluginIds.contains(spec.id) && !existing.contains(spec.id)) {
+        addCard(spec);
+      }
+    }
+  }
+
   void addCard(BuiltinSpec plugin) {
     final s = widget.state.settings;
     final size = sizeToPx(plugin.defaultSize, s.gridCell, s.gridGap);
@@ -611,12 +923,14 @@ class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObser
     final others = [
       for (final c in widget.state.cards)
         snap.Rect(c.x, c.y, c.pxSize(s.gridCell, s.gridGap).w,
-            c.pxSize(s.gridCell, s.gridGap).h)
+            c.pxSize(s.gridCell, s.gridGap).h),
+      if (s.avoidDesktopIcons) ..._desktopIcons,
     ];
     final spot = snap.findFreeSpot(
       snap.PxRect(size.w, size.h),
       others,
       target,
+      desktopGrid: s.alignDesktopGrid ? _desktopGrid : null,
     );
     final maxZ = widget.state.cards.fold<int>(0, (m, c) => math.max(m, c.z));
     final card = WidgetCard(
@@ -636,53 +950,62 @@ class AppRootState extends State<AppRoot> with TrayListener, WidgetsBindingObser
         '(${card.size})，现有 ${widget.state.cards.length} 张');
     widget.store.save(widget.state);
     setState(() => _revision++);
+    _syncTileWindows();
   }
 
   void removeCard(WidgetCard card) {
     widget.state.cards.removeWhere((c) => c.id == card.id);
+    _settingsSigCache.remove(card.id);
+    widget.tileRegistry?.release(card.id);
     Log.i('app',
         '移除组件 ${card.pluginId}(${card.id})，剩 ${widget.state.cards.length} 张');
     widget.store.save(widget.state);
     setState(() => _revision++);
+    _syncTileWindows();
   }
+
+  Widget buildCardBody(WidgetCard card, Size size) => BuiltinCardBody(
+        // 卡片 key 只编码"会改变运行时行为"的量：卡片 id、尺寸、
+        // 本卡片的设置。
+        key: ValueKey('${card.id}:${card.size}:${_settingsSig(card)}:'),
+        card: card,
+        size: size,
+        store: widget.store,
+        state: widget.state,
+        onRequestSize: (s) {
+          card.size = s;
+          // 尺寸变了中心也就变了，家要跟着刷新：不然下次布局变化时
+          // 会按旧中心把卡片钉回去，看起来像自己挪了半个身位
+          anchorCard(card);
+          widget.store.save(widget.state);
+          setState(() => _revision++);
+          _syncTileWindows();
+        },
+        onOpenSettings: () => openPanel(cardId: card.id),
+      );
 
   @override
   Widget build(BuildContext context) {
+    if (widget.tileRegistry != null) {
+      // 独立磁贴小窗模式：隐式主窗口仅在拖拽时绘制对齐辅助线，静止时 0 组件、0 重绘
+      return ValueListenableBuilder<List<snap.Guide>>(
+        valueListenable: widget.tileRegistry!.activeGuides,
+        builder: (context, guides, _) => GuidesLayer(guides: guides),
+      );
+    }
+
     return Stack(
       children: [
         DesktopSurface(
           key: _surfaceKey,
           state: widget.state,
           store: widget.store,
+          desktopIcons: _desktopIcons,
+          desktopGrid: _desktopGrid,
+          onRefreshDesktopLayout: () => _refreshDesktopLayout(),
           onCardSecondaryTap: (card) => openPanel(cardId: card.id),
           onCardAnchor: anchorCard,
-          buildPluginBody: (card, size) => BuiltinCardBody(
-            // 卡片 key 只编码"会改变运行时行为"的量：卡片 id、尺寸、
-            // 本卡片的设置、插件代码版本。
-            //
-            // 以前这里放的是全局 _revision——面板里改**任何**一项设置
-            // （模糊强度、主题、透明度……）都会让所有卡片的 key 变化，
-            // 5 张卡片的内容全部销毁重建，瞬时内存峰值和 GC 压力
-            // 全是白付的。现在：外观类设置走壁纸监听/宿主重建即可，
-            // 卡片内容只在真正影响它的量变化时才重建。
-            key: ValueKey(
-              '${card.id}:${card.size}:'
-              '${jsonEncode(card.settings)}:'
-            ),
-            card: card,
-            size: size,
-            store: widget.store,
-            state: widget.state,
-            onRequestSize: (s) {
-              card.size = s;
-              // 尺寸变了中心也就变了，家要跟着刷新：不然下次布局变化时
-              // 会按旧中心把卡片钉回去，看起来像自己挪了半个身位
-              anchorCard(card);
-              widget.store.save(widget.state);
-              setState(() => _revision++);
-            },
-            onOpenSettings: () => openPanel(cardId: card.id),
-          ),
+          buildPluginBody: buildCardBody,
         ),
       ],
     );

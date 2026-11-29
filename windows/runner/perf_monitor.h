@@ -4,19 +4,20 @@
 #include <flutter/encodable_value.h>
 #include <pdh.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 
 /// 系统性能快照：CPU / 内存 / GPU / 磁盘占用率与自上次调用以来的网速。
 ///
-/// 「性能」磁贴每秒拉一次。**差分在原生侧算**——上次采样的空闲/内核/
-/// 用户时间与网卡字节数存在实例里，单次调用只有几个内核 API，微秒级。
-/// GPU 与磁盘走 PDH 计数器（GPU Engine 利用率、PhysicalDisk 活动时间），
-/// 查询句柄惰性创建、每拍共用一次 PdhCollectQueryData。
-/// 没有轮询线程、没有常驻定时器：没人拉快照就是零开销（与 smtc 的
-/// 「首次调用才起线程」同一个设计取向）。
+/// 主 UI 线程调用 [Snapshot] 仅做微秒级缓存读取；真正的内核/PDH/网卡采集
+/// 在惰性启动的后台工作线程上异步刷新，避免 PDH 枚举 GPU 引擎阻塞 Win32
+/// 消息队列导致鼠标卡顿。无请求超过 10 秒自动停止采集。
 class PerfMonitor {
  public:
   static PerfMonitor& Instance();
+  ~PerfMonitor();
 
   /// 返回字段（均为 -1 表示该值本拍不可用：首拍无基线/计数器回绕/无此硬件）：
   ///   cpu      double  总 CPU 占用率 0-100
@@ -29,7 +30,11 @@ class PerfMonitor {
   flutter::EncodableMap Snapshot();
 
  private:
-  PerfMonitor() = default;
+  PerfMonitor();
+
+  void EnsureWorker();
+  void WorkerLoop();
+  flutter::EncodableMap CollectOnce();
 
   // ---- CPU / 网速差分状态 ----
   bool has_prev_ = false;
@@ -53,7 +58,14 @@ class PerfMonitor {
   bool pdh_baseline_ = false;  // 速率型计数器要两次采集才有值
   int pdh_fail_streak_ = 0;    // 连续失败计数，达到阈值就重建查询
 
-  std::mutex mutex_;
+  std::mutex cache_mutex_;
+  flutter::EncodableMap cached_;
+  std::mutex wake_mutex_;
+  std::condition_variable wake_cv_;
+  std::atomic<bool> started_{false};
+  std::atomic<bool> stop_{false};
+  std::atomic<unsigned long long> last_request_ms_{0};
+  std::thread worker_;
 };
 
 #endif  // RUNNER_PERF_MONITOR_H_

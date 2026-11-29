@@ -105,6 +105,8 @@ class ViewWindow {
   static bool pending_dark_valid_;
   static bool pending_dark_;
   bool in_size_move_ = false;
+  int sync_restore_w_ = 0;
+  int sync_restore_h_ = 0;
 };
 
 #endif  // RUNNER_VIEW_WINDOW_H_

@@ -13,6 +13,8 @@ namespace {
 
 // 无边框窗口四个角的圆角半径（逻辑像素）。Win11 走 DWM 圆角，Win10 用区域裁剪。
 constexpr int kCornerRadiusLogical = 12;
+constexpr UINT kWmDpiChangedBeforeParent = 0x02E2;
+constexpr UINT_PTR kSyncSizeTimerId = 1001;
 
 // ---- 两个"已导出但没写进公开头文件"的接口 ----
 //
@@ -183,8 +185,46 @@ LRESULT ViewWindow::Handle(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND:
       return 1;
     case WM_ENTERSIZEMOVE:
+      KillTimer(hwnd, kSyncSizeTimerId);
+      sync_restore_w_ = 0;
+      sync_restore_h_ = 0;
       in_size_move_ = true;
       return 0;
+    case WM_TIMER:
+      if (w == kSyncSizeTimerId) {
+        KillTimer(hwnd, kSyncSizeTimerId);
+        const int rw = sync_restore_w_;
+        const int rh = sync_restore_h_;
+        sync_restore_w_ = 0;
+        sync_restore_h_ = 0;
+        if (child_) {
+          SendMessage(child_, kWmDpiChangedBeforeParent, 0, 0);
+        }
+        if (rw > 0 && rh > 0 && !IsZoomed(hwnd) && !IsIconic(hwnd)) {
+          SetWindowPos(hwnd, nullptr, 0, 0, rw, rh,
+                       SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE |
+                           SWP_FRAMECHANGED);
+        }
+        if (controller_) {
+          FlutterDesktopViewControllerForceRedraw(
+              static_cast<FlutterDesktopViewControllerRef>(controller_));
+        }
+        return 0;
+      }
+      break;
+    case WM_DPICHANGED: {
+      if (child_) {
+        SendMessage(child_, kWmDpiChangedBeforeParent, w, l);
+      }
+      const auto* suggested = reinterpret_cast<const RECT*>(l);
+      if (suggested) {
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                     suggested->right - suggested->left,
+                     suggested->bottom - suggested->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+      }
+      return 0;
+    }
     // 拖动贴边分屏（反馈 Fb0011 当年自己实现的 snap）已删：WS_THICKFRAME
     // 加回来之后系统 Aero Snap 原生生效（Win11 还带布局选择浮层），
     // 两套 snap 同时工作会在 WM_EXITSIZEMOVE 里互相覆盖。
@@ -256,13 +296,20 @@ LRESULT ViewWindow::Handle(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     }
     case WM_CLOSE:
       // 点 X 只收起，不退出——托盘还在，磁贴也还在跑。
-      // 真正的退出走托盘菜单。
+      // 同步通知 Dart 把可见性置 false，避免 Alt+F4 / 任务栏关闭后
+      // 内容树滞留后台、下次打开也不重播入场动画。
       Hide();
+      if (FlutterWindow* fw = FlutterWindow::instance()) {
+        fw->NotifyWindowHidden(key_);
+      }
       return 0;
     case WM_ACTIVATE:
       if (LOWORD(w) != WA_INACTIVE && child_) SetFocus(child_);
       return 0;
     case WM_DESTROY:
+      KillTimer(hwnd, kSyncSizeTimerId);
+      sync_restore_w_ = 0;
+      sync_restore_h_ = 0;
       hwnd_ = nullptr;
       return 0;
     default:
@@ -339,6 +386,11 @@ int64_t ViewWindow::Create(int64_t engine_id) {
   dwm_round_ok_ =
       SUCCEEDED(DwmSetWindowAttribute(hwnd_, 33, &corner, sizeof(corner)));
 
+  // 强制系统立刻走一次 WM_NCCALCSIZE(TRUE)，确保后续 GetClientRect 拿到完整无边框客户区。
+  SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+               SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                   SWP_NOACTIVATE);
+
   // 玻璃不走 native：WCA 亚克力在这台 Win10 上渲染成整窗透明、还拖慢合成。
   // 和磁贴卡片一样，模糊由 Flutter 侧直接画那张预模糊壁纸（见 panel_app.dart），
   // 这里就是一块普通不透明窗口 + 区域圆角。
@@ -367,6 +419,9 @@ int64_t ViewWindow::Create(int64_t engine_id) {
   // 照抄 Win32Window::SetChildContent 的做法：只 SetParent + MoveWindow。
   // 自己再去改 WS_CHILD 是多余的，Flutter 建出来的视图窗口本来就是子窗口。
   SetParent(child_, hwnd_);
+  // child_ 在 SetParent 之前是无父窗口状态（默认 96 DPI），挂到父窗口后
+  // 主动补发 WM_DPICHANGED_BEFOREPARENT，让 Flutter 视图同步当前窗口真实 DPI。
+  SendMessage(child_, kWmDpiChangedBeforeParent, 0, 0);
   MoveWindow(child_, 0, 0, props.width, props.height, TRUE);
   SetFocus(child_);
 
@@ -385,11 +440,41 @@ void ViewWindow::Show() {
     ShowWindow(hwnd_, SW_SHOW);
   }
   SetForegroundWindow(hwnd_);
+  if (child_) {
+    SendMessage(child_, kWmDpiChangedBeforeParent, 0, 0);
+  }
+  if (!IsZoomed(hwnd_) && !IsIconic(hwnd_)) {
+    RECT wr{};
+    GetWindowRect(hwnd_, &wr);
+    const int ww = wr.right - wr.left;
+    const int wh = wr.bottom - wr.top;
+    if (ww > 1 && wh > 1) {
+      if (sync_restore_w_ <= 0 || sync_restore_h_ <= 0) {
+        sync_restore_w_ = ww;
+        sync_restore_h_ = wh;
+      }
+      SetWindowPos(hwnd_, nullptr, 0, 0, sync_restore_w_, sync_restore_h_ - 1,
+                   SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+      SetTimer(hwnd_, kSyncSizeTimerId, 45, nullptr);
+    }
+  } else if (controller_) {
+    FlutterDesktopViewControllerForceRedraw(
+        static_cast<FlutterDesktopViewControllerRef>(controller_));
+  }
   if (child_) SetFocus(child_);
 }
 
 void ViewWindow::Hide() {
-  if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
+  if (!hwnd_) return;
+  KillTimer(hwnd_, kSyncSizeTimerId);
+  if (sync_restore_w_ > 0 && sync_restore_h_ > 0 && !IsZoomed(hwnd_) &&
+      !IsIconic(hwnd_)) {
+    SetWindowPos(hwnd_, nullptr, 0, 0, sync_restore_w_, sync_restore_h_,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+  }
+  sync_restore_w_ = 0;
+  sync_restore_h_ = 0;
+  ShowWindow(hwnd_, SW_HIDE);
 }
 
 bool ViewWindow::visible() const {

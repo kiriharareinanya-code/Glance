@@ -54,16 +54,42 @@ class _BuiltinCardBodyState extends State<BuiltinCardBody> {
     // 拿过一次初始值，时钟这类每秒重绘的会自己读最新值；其余的等下次
     // 因别的原因重挂载（改尺寸/改设置）时生效。
     Wallpaper.dominantColor.addListener(_pushTheme);
+    Wallpaper.brightness.addListener(_pushTheme);
+    Wallpaper.palette.addListener(_pushTheme);
+    Wallpaper.themeSets.addListener(_pushTheme);
+  }
+
+  @override
+  void didUpdateWidget(covariant BuiltinCardBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldS = oldWidget.state.settings;
+    final newS = widget.state.settings;
+    if (oldS.autoColorFromWallpaper != newS.autoColorFromWallpaper ||
+        oldS.autoForegroundFromWallpaper != newS.autoForegroundFromWallpaper ||
+        oldS.glassTint != newS.glassTint ||
+        oldS.cardColor != newS.cardColor ||
+        oldS.paletteIndex != newS.paletteIndex) {
+      _pushTheme();
+    }
   }
 
   @override
   void dispose() {
     Wallpaper.dominantColor.removeListener(_pushTheme);
+    Wallpaper.brightness.removeListener(_pushTheme);
+    Wallpaper.palette.removeListener(_pushTheme);
+    Wallpaper.themeSets.removeListener(_pushTheme);
     _controller?.unmount();
     super.dispose();
   }
 
-  void _pushTheme() => _ctx?.themeAccent = _themeAccentHex();
+  void _pushTheme() {
+    final next = _themeAccentHex();
+    final ctx = _ctx;
+    if (ctx == null || ctx.themeAccent == next) return;
+    ctx.themeAccent = next;
+    _controller?.onThemeChange();
+  }
 
   /// 只有用户开了"从壁纸取色"或"文字颜色也用取色"其中一个开关，才把
   /// 算出来的强调色递给组件——两个开关都关着时组件拿到 null，自己退回
@@ -71,17 +97,35 @@ class _BuiltinCardBodyState extends State<BuiltinCardBody> {
   String? _themeAccentHex() {
     final s = widget.state.settings;
     if (!s.autoColorFromWallpaper && !s.autoForegroundFromWallpaper) return null;
-    final c = Wallpaper.dominantColor.value;
+
+    // 优先直接取当前激活莫奈套色中的语义强调色（与卡片背景染色同套同源）
+    final activeSet = Wallpaper.activeThemeSet(s.paletteIndex);
+    if (activeSet != null) {
+      final hex = activeSet.accent
+          .toARGB32()
+          .toRadixString(16)
+          .padLeft(8, '0')
+          .substring(2);
+      return '#$hex';
+    }
+
+    final pal = Wallpaper.palette.value;
+    final i = s.paletteIndex;
+    final picked = (s.autoColorFromWallpaper && i >= 0 && i < pal.length)
+        ? pal[i]
+        : Wallpaper.dominantColor.value;
+    final c = picked ?? Wallpaper.dominantColor.value;
     if (c == null) return null;
 
-    // Material 的 tonalSpot 方案算出来的 primary 饱和度本来就压得低，
-    // 直接把这个颜色当"文字色"画在卡片上时，经常又暗又灰。照搬
-    // card_view.dart 里 _micaBase 的"明度推向两极"手法：只保留色相，
-    // 明度按卡片背景明暗推到能读的档位，饱和度顶一个下限。
+    // 兜底：若套色尚未就绪，按全屏壁纸平均亮度推算一致的强调色
     final hsl = HSLColor.fromColor(c);
-    final dark = Wallpaper.brightness.value < 0.5;
+    final bgL = Wallpaper.brightness.value;
+    final tint = s.glassTint.clamp(0.0, 1.0);
+    final cardBase = s.autoColorFromWallpaper ? c : Color(s.cardColor);
+    final blended = cardBase.computeLuminance() * tint + bgL * (1 - tint);
+    final dark = blended < 0.5;
     final sat = hsl.saturation.clamp(0.55, 1.0);
-    final lightness = dark ? 0.72 : 0.38;
+    final lightness = dark ? 0.74 : 0.36;
     final vivid = HSLColor.fromAHSL(1, hsl.hue, sat, lightness).toColor();
     final hex = vivid.toARGB32().toRadixString(16).padLeft(8, '0').substring(2);
     return '#$hex';

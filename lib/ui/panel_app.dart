@@ -20,13 +20,16 @@ import '../core/theme.dart';
 import '../native/native_bridge.dart';
 import '../store/store.dart';
 import 'app_root.dart';
+import 'oobe.dart';
 import 'panel.dart';
+import 'panel_theme.dart';
 import 'wallpaper.dart';
 
 /// 设置窗口该显示哪一页 / 定位到哪张卡片。
 /// 托盘、右键卡片都往这里写，设置窗口监听。
 final ValueNotifier<int?> panelTabRequest = ValueNotifier(null);
 final ValueNotifier<String?> panelCardRequest = ValueNotifier(null);
+final ValueNotifier<bool> panelOobeRequest = ValueNotifier(false);
 
 /// 面板主题重建信号。
 ///
@@ -80,15 +83,31 @@ class _PanelAppState extends State<PanelApp> {
     //   2. panelThemeRevision 被 bump（用户手动改了 settings.theme）
     // AnimatedBuilder 内部 setState，外层 PanelApp 不会重建。
     return AnimatedBuilder(
-      animation: Listenable.merge([systemBrightness, panelThemeRevision]),
+      animation: Listenable.merge([
+        systemBrightness,
+        panelThemeRevision,
+        panelOobeRequest,
+        Wallpaper.dominantColor,
+        Wallpaper.dominantSeed,
+      ]),
       builder: (context, _) {
         final light =
             effectiveBrightness(widget.state.settings) == Brightness.light;
+        final colors = PanelColors.resolve(
+          light: light,
+          schemeId: widget.state.settings.panelScheme,
+          wallpaperSeed:
+              Wallpaper.dominantSeed.value ?? Wallpaper.dominantColor.value,
+        );
         // 窗口级深浅色跟着生效亮度走（DWM 边框/阴影/窗口菜单）
         _syncWindowTheme(light);
         // 窗口底色改由亚克力层自己画（见 [_AcrylicBackdrop]），
         // Scaffold 不能再铺一层不透明底，否则整块把壁纸盖住。
         const bg = Colors.transparent;
+        final showOobe =
+            !widget.state.settings.oobeCompleted || panelOobeRequest.value;
+        final animDur =
+            widget.state.settings.animations ? kMd3Medium : Duration.zero;
         return FluentApp(
           debugShowCheckedModeBanner: false,
           title: 'Glance 设置',
@@ -99,11 +118,7 @@ class _PanelAppState extends State<PanelApp> {
           theme: FluentThemeData(
             brightness: light ? Brightness.light : Brightness.dark,
             fontFamily: 'TsukushiBMaru',
-            // 主色沿用磁贴那套天蓝：浅色下加深一档，保证对比度
-            accentColor: AccentColor.swatch({
-              'normal':
-                  light ? const Color(0xFF1565C0) : const Color(0xFF7CC7FF),
-            }),
+            accentColor: AccentColor.swatch({'normal': colors.primary}),
             scaffoldBackgroundColor: bg,
           ),
           home: Stack(
@@ -112,32 +127,71 @@ class _PanelAppState extends State<PanelApp> {
               _AcrylicBackdrop(light: light),
               ScaffoldPage(
                 padding: EdgeInsets.zero,
-                content: ValueListenableBuilder<int?>(
-                  valueListenable: panelTabRequest,
-                  builder: (context, tab, _) =>
-                      ValueListenableBuilder<String?>(
-                    valueListenable: panelCardRequest,
-                    builder: (context, cardId, _) => ControlPanel(
-                      // 换页/换定位卡片时重建，其余时候不动
-                      key: ValueKey('panel:$tab:$cardId'),
-                      state: widget.state,
-                      store: widget.store,
-                      focusCardId: cardId,
-                      initialTab: tab,
-                      // 独立窗口里不要遮罩、不要固定尺寸、不要自绘关闭按钮
-                      embedded: false,
-                      onClose: () => widget.appKey.currentState?.hidePanelWindow(),
-                      onChanged: () => widget.appKey.currentState?.onPanelChanged(),
-                      onAdd: (plugin) => widget.appKey.currentState?.addCard(plugin),
-                      // 每块屏都放过这种组件了就不让再加。判断要用磁贴那边的
-                      // 显示器信息，所以问 appKey 而不是在面板里自己算。
-                      canAdd: (pluginId) =>
-                          widget.appKey.currentState?.canAddPlugin(pluginId) ??
-                          true,
-                      onRemove: (card) =>
-                          widget.appKey.currentState?.removeCard(card),
-                    ),
-                  ),
+                content: AnimatedSwitcher(
+                  duration: animDur,
+                  switchInCurve: kMd3Curve,
+                  switchOutCurve: kMd3ExitCurve,
+                  child: showOobe
+                      ? OobeFlow(
+                          key: const ValueKey('oobe'),
+                          state: widget.state,
+                          store: widget.store,
+                          colors: colors,
+                          onSettingsChanged: () {
+                            widget.store.save(widget.state);
+                            widget.appKey.currentState?.onPanelChanged();
+                          },
+                          onComplete: (selectedIds) {
+                            widget.state.settings.oobeCompleted = true;
+                            panelOobeRequest.value = false;
+                            widget.appKey.currentState
+                                ?.syncOobePlugins(selectedIds);
+                            widget.store.save(widget.state);
+                            widget.appKey.currentState?.onPanelChanged();
+                            panelThemeRevision.value++;
+                          },
+                          onSkip: () {
+                            widget.state.settings.oobeCompleted = true;
+                            panelOobeRequest.value = false;
+                            widget.store.save(widget.state);
+                            widget.appKey.currentState?.onPanelChanged();
+                            panelThemeRevision.value++;
+                          },
+                          onCloseWindow: () =>
+                              widget.appKey.currentState?.hidePanelWindow(),
+                        )
+                      : ValueListenableBuilder<int?>(
+                          key: const ValueKey('control_panel'),
+                          valueListenable: panelTabRequest,
+                          builder: (context, tab, _) =>
+                              ValueListenableBuilder<String?>(
+                            valueListenable: panelCardRequest,
+                            builder: (context, cardId, _) => ControlPanel(
+                              // 换页/换定位卡片时重建，其余时候不动
+                              key: ValueKey('panel:$tab:$cardId'),
+                              state: widget.state,
+                              store: widget.store,
+                              focusCardId: cardId,
+                              initialTab: tab,
+                              // 独立窗口里不要遮罩、不要固定尺寸、不要自绘关闭按钮
+                              embedded: false,
+                              onClose: () =>
+                                  widget.appKey.currentState?.hidePanelWindow(),
+                              onChanged: () =>
+                                  widget.appKey.currentState?.onPanelChanged(),
+                              onAdd: (plugin) =>
+                                  widget.appKey.currentState?.addCard(plugin),
+                              // 每块屏都放过这种组件了就不让再加。判断要用磁贴那边的
+                              // 显示器信息，所以问 appKey 而不是在面板里自己算。
+                              canAdd: (pluginId) =>
+                                  widget.appKey.currentState
+                                      ?.canAddPlugin(pluginId) ??
+                                  true,
+                              onRemove: (card) =>
+                                  widget.appKey.currentState?.removeCard(card),
+                            ),
+                          ),
+                        ),
                 ),
               ),
             ],
@@ -190,7 +244,7 @@ class _AcrylicBackdrop extends StatelessWidget {
         // 壁纸下是明显看得出深浅的。七成上下：壁纸的月亮/海面层次透得出，
         // 正文对比度也还充足。
         ColoredBox(
-          color: light ? const Color(0xB0F3F3F6) : const Color(0xB3171B1B),
+          color: light ? const Color(0xB8EEF2FA) : const Color(0xBA0E1117),
         ),
       ],
     );

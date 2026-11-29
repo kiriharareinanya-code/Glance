@@ -21,8 +21,16 @@ library;
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
 
-/// 一次滚动过渡的时长。比属性过渡（260ms）略长，让回弹看得清。
+/// 一次滚动过渡的默认物理弹簧参数（高刚度快收敛，支持运行中途打断并保留实时速度）。
+const SpringDescription kDefaultSpring = SpringDescription(
+  mass: 1.0,
+  stiffness: 360.0,
+  damping: 32.0,
+);
+
+/// 一次滚动过渡的基准时长常量（向后兼容保留）。
 const Duration kSpringDuration = Duration(milliseconds: 420);
 
 /// 阻尼弹簧曲线：从 0 出发冲到 1，轻微过冲后回稳。
@@ -53,10 +61,7 @@ class SpringCurve extends Curve {
   }
 }
 
-/// 让 [child] 按 [offset] 做弹簧式纵向平移。
-///
-/// [offset] 是**绝对目标位移**（像素，负值=内容往上走）。值变化时从当前
-/// 实际位置弹簧到新位置；值不变则完全静止（不占帧、不重绘）。
+/// 让 [child] 按 [offset] 做真物理弹簧纵向平移（支持中途连滚继承实时速度）。
 class SpringSlide extends StatefulWidget {
   const SpringSlide({
     super.key,
@@ -65,6 +70,7 @@ class SpringSlide extends StatefulWidget {
     this.animate = true,
     this.duration = kSpringDuration,
     this.curve = const SpringCurve(),
+    this.spring = kDefaultSpring,
   });
 
   /// 目标纵向位移（像素）。调用方按"行高 × 行序号"算出即可。
@@ -76,6 +82,7 @@ class SpringSlide extends StatefulWidget {
   final bool animate;
   final Duration duration;
   final Curve curve;
+  final SpringDescription spring;
 
   @override
   State<SpringSlide> createState() => _SpringSlideState();
@@ -84,39 +91,32 @@ class SpringSlide extends StatefulWidget {
 class _SpringSlideState extends State<SpringSlide>
     with SingleTickerProviderStateMixin {
   late AnimationController _ac;
-  late Animation<double> _anim;
-
-  /// 动画的起点（上一次实际显示到的位置）
-  double _from = 0;
 
   @override
   void initState() {
     super.initState();
-    _from = widget.offset;
-    _anim = AlwaysStoppedAnimation(_from);
-    _ac = AnimationController(vsync: this, duration: widget.duration)
-      ..value = 1;
+    _ac = AnimationController.unbounded(vsync: this, value: widget.offset);
   }
 
   @override
   void didUpdateWidget(SpringSlide old) {
     super.didUpdateWidget(old);
-    if (widget.offset == old.offset) return;
     if (!widget.animate) {
-      // 关掉动画：直接到位，并把动画位置同步过去
-      _from = widget.offset;
-      _anim = AlwaysStoppedAnimation(_from);
-      _ac.value = 1;
+      // 关掉动画：立即停止并直接到位
+      _ac.stop();
+      _ac.value = widget.offset;
       return;
     }
-    // 从"当前实际位置"出发而不是从上一个目标出发——连续换句时
-    // 不会出现位置跳回起点再追过去
-    _from = _anim.value;
-    _anim = Tween<double>(begin: _from, end: widget.offset)
-        .animate(CurvedAnimation(parent: _ac, curve: widget.curve));
-    _ac
-      ..duration = widget.duration
-      ..forward(from: 0);
+    if (widget.offset == old.offset) return;
+    // 从当前实际位置和实时速度出发，连续换句或滚轮连滑时丝滑衔接
+    final sim = SpringSimulation(
+      widget.spring,
+      _ac.value,
+      widget.offset,
+      _ac.velocity,
+      tolerance: const Tolerance(distance: 0.5, velocity: 4.0),
+    );
+    _ac.animateWith(sim);
   }
 
   @override
@@ -134,11 +134,11 @@ class _SpringSlideState extends State<SpringSlide>
       );
     }
     return AnimatedBuilder(
-      animation: _anim,
-      // child 不参与重建——每帧只有 Transform 在变
-      child: widget.child,
+      animation: _ac,
+      // RepaintBoundary 隔离孩子重绘——每帧只有 Transform 在平移
+      child: RepaintBoundary(child: widget.child),
       builder: (context, child) => Transform.translate(
-        offset: Offset(0, _anim.value),
+        offset: Offset(0, _ac.value),
         child: child,
       ),
     );

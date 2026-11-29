@@ -13,21 +13,26 @@ class AppSettings {
     this.gridGap = kDefaultGap,
     this.snapEnabled = true,
     this.snapThreshold = 10,
+    this.avoidDesktopIcons = true,
+    this.alignDesktopGrid = false,
     this.locked = false,
     this.animations = true,
     this.cardColor = 0xFF2A2A2E,
     this.cardRadius = 26,
-    this.material = 'opaque',
+    this.material = 'acrylic',
     this.glassTint = 0.35,
     this.glassBlur = 18,
+    this.liquidFlowAngle = 35.0,
     this.liveRefreshMs = 0,
     this.theme = 'auto',
+    this.panelScheme = 'monet',
     this.marketBaseUrl = '',
     this.autoColorFromWallpaper = false,
     this.paletteIndex = 0,
     this.autoForegroundFromWallpaper = false,
     this.logEnabled = false,
     this.sidebarWidth = kSidebarWidthDefault,
+    this.oobeCompleted = false,
   });
 
   /// 网格单元边长（逻辑像素）
@@ -38,6 +43,12 @@ class AppSettings {
 
   bool snapEnabled;
   double snapThreshold;
+
+  /// 自动避开 Windows 桌面图标（默认开启）
+  bool avoidDesktopIcons;
+
+  /// 对齐 Windows 桌面图标网格（默认关闭）
+  bool alignDesktopGrid;
 
   /// 锁定布局：禁止拖拽与改尺寸
   bool locked;
@@ -50,7 +61,7 @@ class AppSettings {
   /// 圆角半径。必须与推给 native 的命中区半径一致，否则视觉与输入错位。
   double cardRadius;
 
-  /// 卡片材质：opaque(不透明) / acrylic(亚克力模糊) / mica(云母)
+  /// 卡片材质：acrylic(毛玻璃) / mica(云母)
   ///
   /// 后两者是 Windows 11 的系统背景材质，由 DWM 绘制在窗口区域内。
   /// 因为窗口区域被裁成了卡片形状，材质恰好只出现在卡片里。
@@ -62,6 +73,9 @@ class AppSettings {
   /// 模糊强度
   double glassBlur;
 
+  /// 液态玻璃内部流动方向角度（0–360°，0° 向右，90° 向下）
+  double liquidFlowAngle;
+
   /// 动态壁纸的刷新间隔（毫秒）。0 = 只在启动时抓一次。
   /// Wallpaper Engine 这类动态壁纸需要开启才会跟着动。
   int liveRefreshMs;
@@ -69,6 +83,9 @@ class AppSettings {
   /// 深浅色：auto（跟随系统）/ light / dark。
   /// 只管设置窗口和侧边栏——卡片的文字明暗跟壁纸走（见 card_view）。
   String theme;
+
+  /// 控制面板配色方案：monet（跟随壁纸莫奈）/ violet / sage / amber / rose / teal / slate。
+  String panelScheme;
 
   /// 更新检查的自定义下载源（Unisphere）。空串表示用内置的默认地址
   /// （见 kMarketBaseUrl；名字里的 market 是插件市场时代的遗留，键名
@@ -113,11 +130,16 @@ class AppSettings {
   /// 防止手改配置文件塞进一个把内容区挤没的数。
   double sidebarWidth;
 
+  /// 是否已完成首次使用引导（OOBE）。未完成时启动会自动弹出向导。
+  bool oobeCompleted;
+
   Map<String, Object?> toJson() => {
         'gridCell': gridCell,
         'gridGap': gridGap,
         'snapEnabled': snapEnabled,
         'snapThreshold': snapThreshold,
+        'avoidDesktopIcons': avoidDesktopIcons,
+        'alignDesktopGrid': alignDesktopGrid,
         'locked': locked,
         'animations': animations,
         'cardColor': cardColor,
@@ -125,14 +147,17 @@ class AppSettings {
         'material': material,
         'glassTint': glassTint,
         'glassBlur': glassBlur,
+        'liquidFlowAngle': liquidFlowAngle,
         'liveRefreshMs': liveRefreshMs,
         'theme': theme,
+        'panelScheme': panelScheme,
         if (marketBaseUrl.isNotEmpty) 'marketBaseUrl': marketBaseUrl,
         'autoColorFromWallpaper': autoColorFromWallpaper,
         'paletteIndex': paletteIndex,
         'autoForegroundFromWallpaper': autoForegroundFromWallpaper,
         'logEnabled': logEnabled,
         if (sidebarWidth != kSidebarWidthDefault) 'sidebarWidth': sidebarWidth,
+        'oobeCompleted': oobeCompleted,
       };
 
   static AppSettings fromJson(Map<String, Object?> j) => AppSettings(
@@ -140,15 +165,24 @@ class AppSettings {
         gridGap: (j['gridGap'] as num?)?.toInt() ?? kDefaultGap,
         snapEnabled: j['snapEnabled'] as bool? ?? true,
         snapThreshold: (j['snapThreshold'] as num?)?.toDouble() ?? 10,
+        avoidDesktopIcons: j['avoidDesktopIcons'] as bool? ?? true,
+        alignDesktopGrid: j['alignDesktopGrid'] as bool? ?? false,
         locked: j['locked'] as bool? ?? false,
         animations: j['animations'] as bool? ?? true,
         cardColor: (j['cardColor'] as num?)?.toInt() ?? 0xFF2A2A2E,
         cardRadius: (j['cardRadius'] as num?)?.toDouble() ?? 26,
-        material: j['material'] as String? ?? 'opaque',
+        material: switch (j['material'] as String?) {
+          'mica' => 'mica',
+          'liquid' => 'liquid',
+          _ => 'acrylic',
+        },
         glassTint: (j['glassTint'] as num?)?.toDouble() ?? 0.35,
         glassBlur: (j['glassBlur'] as num?)?.toDouble() ?? 18,
+        liquidFlowAngle:
+            ((j['liquidFlowAngle'] as num?)?.toDouble() ?? 35.0).clamp(0.0, 360.0),
         liveRefreshMs: (j['liveRefreshMs'] as num?)?.toInt() ?? 0,
         theme: j['theme'] as String? ?? 'auto',
+        panelScheme: j['panelScheme'] as String? ?? 'monet',
         marketBaseUrl: j['marketBaseUrl'] as String? ?? '',
         autoColorFromWallpaper: j['autoColorFromWallpaper'] as bool? ?? false,
         paletteIndex: j['paletteIndex'] as int? ?? 0,
@@ -157,6 +191,7 @@ class AppSettings {
         logEnabled: j['logEnabled'] as bool? ?? false,
         sidebarWidth: (j['sidebarWidth'] as num?)?.toDouble() ??
             kSidebarWidthDefault,
+        oobeCompleted: j['oobeCompleted'] as bool? ?? false,
       );
 }
 

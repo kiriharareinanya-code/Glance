@@ -6,14 +6,18 @@
 library;
 
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:path/path.dart' as p;
 
 import 'package:flutter/material.dart';
 
 import '../model/card.dart';
 import '../model/settings.dart';
+import 'liquid_glass.dart';
+import 'monet.dart';
 import 'wallpaper.dart';
 
 /// 自定义背景图的平均亮度缓存（WidgetImages 同款模式）：
@@ -93,6 +97,7 @@ class CardView extends StatelessWidget {
     required this.editing,
     required this.child,
     required this.dataDir,
+    this.originListenable,
   });
 
   final WidgetCard card;
@@ -104,6 +109,9 @@ class CardView extends StatelessWidget {
 
   /// 用户数据目录：自定义背景图存放在 `<dataDir>/bg/` 下
   final String dataDir;
+
+  /// 独立磁贴窗口模式下由位置 notifier 实时驱动壁纸切片偏移，拖拽时无需重建 CardView。
+  final ValueListenable<Offset>? originListenable;
 
   /// 面板读取：某张自定义背景图的实测亮度（还没算出来时是 null）。
   /// 配合 [bgRevision] 做状态行刷新。
@@ -138,6 +146,8 @@ class CardView extends StatelessWidget {
   /// 优先用用户在面板上挑中的候选色（paletteIndex），取不到再退回算法给的
   /// primary，都没有就用手选色兜底。
   Color get _autoColor {
+    final activeSet = Wallpaper.activeThemeSet(settings.paletteIndex);
+    if (activeSet != null) return activeSet.surfaceTint;
     final pal = Wallpaper.palette.value;
     final i = settings.paletteIndex;
     if (i >= 0 && i < pal.length) return pal[i];
@@ -165,145 +175,43 @@ class CardView extends StatelessWidget {
   ///
   /// [base] / [bgFile] 由 build 算好后传进来：这条链上会连带跑 HSL 换算，
   /// 而 [_edge] 和 [_foreground] 都会用到它——一次 build 里重复算两遍纯属浪费。
-  bool _brightBackdrop(Color base, File? bgFile) {
+  ({bool bright, double mean}) _backdropInfo(Color base, File? bgFile) {
     if (bgFile != null) {
       final l = _CardBg.luminance(bgFile.path);
-      if (l != null) return l > 0.5;
+      if (l != null) return (bright: l > 0.5, mean: l);
     }
-    if (settings.material == 'opaque') {
-      return base.computeLuminance() > 0.5;
-    }
-    if (settings.material == 'mica') {
-      // 云母必须看合成之后的颜色，不能直接看 cardColor —— 这正是
-      // "白底 + 云母 = 永远黑字看不清" 的根因：底色只决定色板的色相和明暗
-      // 档位，真正贴在屏幕上的是"色板 @ alpha 叠在壁纸上"的结果。
-      final a = _micaAlpha(base);
-      final composite =
-          _micaBase(base).computeLuminance() * a +
-          Wallpaper.brightness.value * (1 - a);
-      return composite > 0.5;
-    }
-    // 亚克力/毛玻璃：染色是薄薄一层，剩下的全是模糊壁纸透上来的。
-    // glassTint 就是这层染色的不透明度，正好当混合权重用。
+    final bgL = Wallpaper.brightness.value;
+    // 统一按全屏壁纸平均亮度与卡片染色程度决定表面明暗，确保全桌面卡片视觉完全一致。
     final tint = settings.glassTint.clamp(0.0, 1.0);
     final cardL = base.computeLuminance();
-    final blended = cardL * tint + Wallpaper.brightness.value * (1 - tint);
-    return blended > 0.5;
+    final blended = cardL * tint + bgL * (1 - tint);
+    return (bright: blended > 0.5, mean: bgL);
   }
 
-  /// 云母色板的色相来源：用户选的卡片底色。
-  ///
-  /// 真 Windows 云母是"带壁纸色相的一层薄色板"，不是把壁纸糊掉。这里让用户
-  /// 的底色决定这层板子长什么样，但要做两件加工：
-  ///
-  ///   1. **明度压到两极**。中间调的半透明板子上深字浅字都读不清，所以浅色
-  ///      底走 0.78~0.94、深色底走 0.10~0.22。真 Windows 云母同样只有浅色/
-  ///      深色两个变体，没有中间态——这不是偷懒，是这材质本来的设计。
-  ///   2. **饱和度压到 0.3 以内**。云母是安静的材质，用户挑了个饱和大红时，
-  ///      不该真在墙上糊一块红板子，只取它的色相倾向。
-  ///
-  /// 底色本身没有饱和度时（纯白/纯灰/纯黑）补一点冷色：纯中性灰一上墙就显脏，
-  /// 偏冷的色相才是这材质高级感的来源。色相取 221°，正是改版前那个写死的
-  /// 0xFF1C2332 的色相，深色底的观感因此和以前保持一致。
-  Color _micaBase(Color base) {
-    final hsl = HSLColor.fromColor(base);
-    final neutral = hsl.saturation < 0.02;
-    final hue = neutral ? 221.0 : hsl.hue;
-    final sat = neutral ? 0.08 : hsl.saturation.clamp(0.0, 0.30);
-    final l = hsl.lightness > 0.5
-        ? 0.78 + (hsl.lightness - 0.5) / 0.5 * 0.16
-        : 0.10 + hsl.lightness / 0.5 * 0.12;
-    return HSLColor.fromAHSL(1, hue, sat, l).toColor();
-  }
-
-  /// 云母色板的厚度。
-  ///
-  /// 深色板保持 0.45 —— 改版前就是这个值，老用户的观感一点不变。
-  /// 浅色板要厚到 0.70：同样的透明度下，深壁纸会把浅板子拖成灰扑扑的中间调，
-  /// 用户选了白色却得到一块灰板，等于这个设置又白设了一次。
-  ///
-  /// 这两档都是"保材质"的选择，不是"保对比度"的选择。云母本来就是半透明的，
-  /// 壁纸足够亮时深色板上的白字确实会发灰（实测纯白壁纸下约 2.2:1）。要让
-  /// 它在任何壁纸下都达到 4.5:1，深色板得厚到 0.85 以上——那时壁纸几乎透不
-  /// 上来，云母就退化成一张不透明深色卡，这个材质也就没有存在意义了。
-  /// 权衡之后选择保质感：真正致命的是"卡面明明是深的、字却按浅底规则画成黑色"
-  /// 那种自相矛盾（本次修的就是它），而不是半透明材质固有的对比度衰减。
-  ///
-  /// 厚度独立于 glassTint —— 那是给亚克力调的，搬过来会让云母要么闷死
-  /// 要么白蒙蒙。
-  double _micaAlpha(Color base) =>
-      HSLColor.fromColor(base).lightness > 0.5 ? 0.70 : 0.45;
-
-  /// 卡片**没有边框**。
-  ///
-  /// 这不是"还没做"，是用户明确要求「**我要纯透明的**」——卡片边界交给
-  /// 毛玻璃材质本身去表达（Win11 的 Fluent 面板在深色壁纸上就是这么做的）。
-  ///
-  /// ## 不要再加边框：这里试过一整轮
-  ///
-  /// 从纯白细边一路试到"莫奈取色 + 自适应 + 通透"，五种画法全部被否：
-  ///
-  /// | 做法 | 被否的理由 |
-  /// |---|---|
-  /// | 1px 细边（alpha 0.12） | 边界太弱，"卡片没有边"→ 显廉价 |
-  /// | 顶亮底暗渐变 | 一头亮一头没有，暗背景上不自然 |
-  /// | 边缘叠白雾（向内 25px） | 深色桌面上是**发光的脏雾**，"太丑""突兀""抢眼" |
-  /// | 三层同心线 | 圆角处三层各自分离，像"描边加重" |
-  /// | 莫奈亮色 → 莫奈暗色 → 通透 | "不更加突兀了？"→ "好恶心"→ "我要纯透明的" |
-  ///
-  /// **规律**：往边上加任何东西，在深色桌面上都会变脏或变跳。加得越多越糟。
-  ///
-  /// 唯一的例外是**无色**的柔光（当前实现）—— 上面被否的全都带着颜色：
-  /// 灰白的边、渐变的边、发蓝的边、带壁纸色调的边。只有"模糊但无色"这一种
-  /// 既保留了材质的厚度感、又不引入任何色偏。用户原话：「**我要模糊透明！
-  /// 即模糊但是没色**」。所以下面这份实现是**无色**的，别再往里加颜色。
-  ///
-  /// ## 为什么无色就成立
-  ///
-  /// 有色时，颜色和壁纸的色相在**互相竞争**——不管深浅都会显得"跳"或"脏"。
-  /// 无色时它不参与竞争，只剩明暗差，视觉上退成"光在边缘上晕开"——
-  /// 这正是毛玻璃该有的样子。
-  Color _edge(bool bright) =>
-      bright ? const Color(0x14000000) : const Color(0x1FFFFFFF);
+  /// 卡片外缘使用内缩 1px 的抗锯齿莫奈细边框（见 [_MonetBorderPainter]）。
 
   /// 卡片内容的默认前景色。
   ///
   /// 默认是"深色底用白字，浅色底用黑字"这套二选一。"莫奈取色"的前景色
-  /// 开关打开时改用 Wallpaper.dominantForeground——Material You 算法配好
-  /// 跟 dominantColor 对比度达标的颜色，不再是非黑即白，也可能带一点点
-  /// 壁纸的色相倾向。这个开关跟卡片底色那个开关各自独立，可以只开一个：
-  /// 比如底色还是手选的深灰，但文字想跟着壁纸的色调走。
-  Color _foreground(bool bright) {
+  /// 开关打开时按当前卡片色相（优先取当前选中的底色，未开底色取色则取壁纸主色）
+  /// 结合卡片实际表面明暗动态推导柔和且对比度达标的前景色。
+  Color _foreground(bool bright, Color base) {
     if (settings.autoForegroundFromWallpaper) {
-      final c = Wallpaper.dominantForeground.value;
-      if (c != null) return c;
+      final tint =
+          settings.autoColorFromWallpaper ? base : Wallpaper.dominantColor.value;
+      if (tint != null) {
+        return Monet.foregroundFor(tint: tint, bright: bright);
+      }
     }
     return bright ? const Color(0xFF16181C) : const Color(0xFFFFFFFF);
   }
 
-  /// 卡片填充色。
-  ///
-  /// 不透明模式：直接用设置里的底色。
-  /// 材质模式：只铺一层薄薄的染色，让 DWM 的模糊透上来。亚克力本身对比度低，
-  /// 完全不铺一层的话文字会糊在背景里读不清，所以留一点点。
-  Color _fill(Color base) {
-    if (settings.material == 'opaque') return base;
-    // 云母：一层由用户底色推导出来的薄色板，alpha 压低让壁纸的色调从下面
-    // 透出来（推导规则见 _micaBase / _micaAlpha）。
-    //
-    // 这里以前写死成 0xFF1C2332，导致"卡片底色"这个设置在云母下完全是个
-    // 摆设——用户调了没反应，配上白底还会触发黑字看不清。
-    if (settings.material == 'mica') {
-      return _micaBase(base).withValues(alpha: _micaAlpha(base));
-    }
-    // 亚克力：只铺一层薄薄的染色，让模糊壁纸透上来。
-    //
-    // alpha 就是用户设的染色强度，**不给任何下限**——染色 0 就全透，
-    // 这是用户的明确要求（"我要透明"）。
-    return base.withValues(alpha: settings.glassTint.clamp(0.0, 1.0));
-  }
+  /// 卡片填充色：全桌面所有卡片统一按用户设定的「染色程度」(`settings.glassTint`) 叠加，
+  /// 不按局部像素强行补乳白或深灰底，保证所有磁贴通透一致。
+  Color _fill(Color base) =>
+      base.withValues(alpha: settings.glassTint.clamp(0.0, 1.0));
 
-  /// 卡片重建时需要被听听的四个信号。
+  /// 卡片重建时需要被听听的信号。
   ///
   /// 合成结果**在所有卡片之间是同一份**，所以建一次就够。以前它在 build 里
   /// 现建，每次重建都要 new 一个 Listenable 再让 AnimatedBuilder 退订重订
@@ -312,32 +220,95 @@ class CardView extends StatelessWidget {
     Wallpaper.brightness,
     Wallpaper.dominantColor,
     Wallpaper.dominantForeground,
+    Wallpaper.palette,
+    Wallpaper.themeSets,
     _CardBg.revision,
   ]);
+
+  static final Map<String, ({Object key, bool bright, Color fill, Color fg, Color border})>
+      _visualCache = {};
+
+  ({bool bright, Color fill, Color fg, Color border}) _resolveVisuals(
+      Color base, File? bgFile) {
+    final bgPath = bgFile?.path ?? '';
+    final bgLum = bgFile != null ? _CardBg.luminance(bgPath) : null;
+    final domArgb = Wallpaper.dominantColor.value?.toARGB32();
+    final activeSet = (bgFile == null && settings.autoColorFromWallpaper)
+        ? Wallpaper.activeThemeSet(settings.paletteIndex)
+        : null;
+    final key = (
+      base.toARGB32(),
+      bgPath,
+      bgLum,
+      settings.glassTint,
+      settings.autoColorFromWallpaper,
+      settings.autoForegroundFromWallpaper,
+      domArgb,
+      Wallpaper.brightness.value,
+      identityHashCode(Wallpaper.image.value),
+      identityHashCode(activeSet),
+    );
+    final cached = _visualCache[card.id];
+    if (cached != null && cached.key == key) {
+      return (
+        bright: cached.bright,
+        fill: cached.fill,
+        fg: cached.fg,
+        border: cached.border,
+      );
+    }
+
+    final backdrop = _backdropInfo(base, bgFile);
+    final bright = backdrop.bright;
+    final fill = _fill(base);
+    final fg = (activeSet != null && settings.autoForegroundFromWallpaper)
+        ? activeSet.foreground
+        : _foreground(bright, base);
+    final border = activeSet != null
+        ? activeSet.border
+        : Monet.borderFor(
+            tint: settings.autoColorFromWallpaper
+                ? base
+                : (Wallpaper.dominantColor.value ?? base),
+            bright: bright,
+          );
+
+    if (_visualCache.length > 64) {
+      _visualCache.clear();
+    }
+    _visualCache[card.id] = (
+      key: key,
+      bright: bright,
+      fill: fill,
+      fg: fg,
+      border: border,
+    );
+    return (bright: bright, fill: fill, fg: fg, border: border);
+  }
 
   @override
   Widget build(BuildContext context) {
     // 壁纸亮度一变，卡片文字/描边颜色要跟着翻转；开了"莫奈取色"时，
-    // dominantColor/dominantForeground 也要跟着壁纸实时变——这两个用在
-    // _baseColor/_foreground 里，之前只监听 brightness，色板变了但没有
-    // 单独触发重建，得等下一次因为亮度也凑巧变化才捎带着刷新，观感是
-    // "换壁纸后颜色要过一会儿才跟上"。三个一起监听，颜色和亮度总是同步。
+    // dominantColor/dominantForeground/palette 也要跟着壁纸实时变。
     //
     // 这里**不再**监听 systemBrightness：卡片明暗只由壁纸和材质决定，
     // 系统深浅色切换不该让卡片重建（见 _brightBackdrop 的说明）。
     return AnimatedBuilder(
       animation: _appearance,
       builder: (context, _) {
-        // 底色、明暗、填充、前景、描边各只算一次。以前这些是 getter，
-        // _edge 和 _foreground 都要问一遍 _brightBackdrop，每次都重跑一遍
-        // HSL 换算和亮度合成——一次 build 里白算四五遍。
+        // 底色、明暗、填充、前景、描边各只算一次（并按签名缓存，跳过重复像素采样与 HCT 换算）。
         final bgFile = _bgImageFile;
         if (bgFile != null) _CardBg.ensure(bgFile.path);
         final base = _baseColor;
-        final bright = _brightBackdrop(base, bgFile);
-        final fill = _fill(base);
-        final foreground = _foreground(bright);
-        final edge = _edge(bright);
+        final visuals = _resolveVisuals(base, bgFile);
+        final bright = visuals.bright;
+        final fill = visuals.fill;
+        final foreground = visuals.fg;
+        final borderColor = visuals.border;
+        final isLiquid = bgFile == null && settings.material == 'liquid';
+        final dpr = MediaQuery.devicePixelRatioOf(context);
+        final cw = (width * dpr).round().clamp(1, 4096);
+        final ch = (height * dpr).round().clamp(1, 4096);
         return SizedBox(
           width: width,
           height: height,
@@ -354,13 +325,40 @@ class CardView extends StatelessWidget {
                     child: Image.file(
                       bgFile,
                       fit: BoxFit.cover,
+                      cacheWidth: width >= height ? cw : null,
+                      cacheHeight: height > width ? ch : null,
                       gaplessPlayback: true,
                       filterQuality: FilterQuality.medium,
                       errorBuilder: (_, _, _) => const SizedBox.shrink(),
                     ),
                   ),
                 )
-              else if (settings.material != 'opaque')
+              else if (isLiquid)
+                SizedBox(
+                  width: width,
+                  height: height,
+                  child: ValueListenableBuilder<ui.Image?>(
+                    valueListenable: Wallpaper.image,
+                    builder: (context, img, _) {
+                      if (img == null) return const SizedBox.shrink();
+                      return LiquidGlassBackground(
+                        image: img,
+                        sharpImage: Wallpaper.sharpImage.value,
+                        width: width,
+                        height: height,
+                        radius: settings.cardRadius,
+                        cardOrigin: Offset(card.x, card.y),
+                        originListenable: originListenable,
+                        tintColor: fill,
+                        bright: bright,
+                        animate: settings.animations,
+                        flowAngleDeg: settings.liquidFlowAngle,
+                      );
+                    },
+                  ),
+                )
+              else if (settings.glassBlur > 0.01 ||
+                  (settings.material == 'mica' && settings.glassTint > 0.001))
                 // 不带 ClipRRect：圆角裁剪改在 _WallpaperSlice 的 painter 里做。
                 // ClipRRect(antiAlias) 会给子内容建一个 layer（saveLayer），
                 // 而 canvas.clipRRect 只是设裁剪区、不产生 layer——每张卡省一层，
@@ -372,73 +370,74 @@ class CardView extends StatelessWidget {
                     valueListenable: Wallpaper.image,
                     builder: (context, img, _) {
                       if (img == null) return const SizedBox.shrink();
-                        // 云母不糊壁纸：壁纸压到半透明当色调底子，上面再盖那层色板。
-                        // 亚克力保持全透，那才是"透过玻璃看桌面"。
-                        //
-                        // 透出强度跟着色板厚度走：色板越厚，下面这层露出来的越少，
-                        // 留太多只是白白把浅色板拖灰。
-                      return _WallpaperSlice(
-                        image: img,
-                        radius: settings.cardRadius,
-                        opaqueAt: settings.material == 'mica'
-                            ? (1 - _micaAlpha(base)).clamp(0.30, 0.55)
-                            : 1.0,
-                        // 卡片在屏幕上的位置，用来算"该取壁纸的哪一块"
-                        cardOrigin: Offset(card.x, card.y),
+                      final originListenable = this.originListenable;
+                      if (originListenable == null) {
+                        return _WallpaperSlice(
+                          image: img,
+                          radius: settings.cardRadius,
+                          opaqueAt: 1.0,
+                          // 卡片在屏幕上的位置，用来算"该取壁纸的哪一块"
+                          cardOrigin: Offset(card.x, card.y),
+                        );
+                      }
+                      return ValueListenableBuilder<Offset>(
+                        valueListenable: originListenable,
+                        builder: (context, origin, _) => _WallpaperSlice(
+                          image: img,
+                          radius: settings.cardRadius,
+                          opaqueAt: 1.0,
+                          cardOrigin: origin,
+                        ),
                       );
                     },
                   ),
                 ),
-              // 卡片本体
-              ClipRRect(
-                borderRadius: BorderRadius.circular(settings.cardRadius),
-                child: Stack(
-                  children: [
-                    Container(
-                      width: width,
-                      height: height,
-                      decoration: BoxDecoration(
-                        // 自定义背景图时图就是底，色板全部让位
-                        // 毛玻璃模式下底色只是一层染色，模糊的壁纸在它下面
-                        color: bgFile != null ? Colors.transparent : fill,
-                        borderRadius:
-                            BorderRadius.circular(settings.cardRadius),
-                      ),
-                      padding: contentPadding,
-                      child: Stack(
-                        children: [
-                          Positioned.fill(
-                            child: DefaultTextStyle(
-                              style: TextStyle(
-                                color: foreground,
-                                fontSize: 13,
-                                // 这里的 DefaultTextStyle 是替换式的（不带 merge），会把
-                                // 主题里传下来的 fontFamily 冲掉，必须显式带上全局字体
-                                fontFamily: 'TsukushiBMaru',
-                                decoration: TextDecoration.none,
-                              ),
-                              child: child,
-                            ),
-                          ),
-                        ],
-                      ),
+              // 卡片本体（不再套外层 ClipRRect：壁纸切片与圆角底已各自裁剪，省掉每帧 saveLayer）
+              Stack(
+                children: [
+                  Container(
+                    width: width,
+                    height: height,
+                    decoration: BoxDecoration(
+                      // 自定义背景图或液态玻璃着色器已绘制背景色，此处保持透明
+                      color: (bgFile != null || isLiquid)
+                          ? Colors.transparent
+                          : fill,
+                      borderRadius:
+                          BorderRadius.circular(settings.cardRadius),
                     ),
-                    // 无色的柔光边：模糊，但**不带任何色相**。见 CardView._edge
-                    // 上面的说明——之前被否的五种画法全都因为带颜色。
-                    // IgnorePointer 防止这层挡住卡片的点击/拖拽。
+                    padding: contentPadding,
+                    child: Stack(
+                      children: [
+                        Positioned.fill(
+                          child: DefaultTextStyle(
+                            style: TextStyle(
+                              color: foreground,
+                              fontSize: 13,
+                              // 这里的 DefaultTextStyle 是替换式的（不带 merge），会把
+                              // 主题里传下来的 fontFamily 冲掉，必须显式带上全局字体
+                              fontFamily: 'TsukushiBMaru',
+                              decoration: TextDecoration.none,
+                            ),
+                            child: RepaintBoundary(child: child),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  // 内缩 1px 抗锯齿圆角细边框（液态玻璃自带菲涅尔高光倒角，不重复画平边框）
+                  if (!isLiquid)
                     Positioned.fill(
                       child: IgnorePointer(
                         child: CustomPaint(
-                          painter: _AcrylicBorderPainter(
+                          painter: _MonetBorderPainter(
                             radius: settings.cardRadius,
-                            base: edge,
-                            bright: bright,
+                            color: borderColor,
                           ),
                         ),
                       ),
                     ),
-                  ],
-                ),
+                ],
               ),
               // 编辑模式的边框提示。不做抖动动画——那属于"特效"。
               if (editing)
@@ -463,70 +462,32 @@ class CardView extends StatelessWidget {
   }
 }
 
-/// 卡片的边：**一条无色的柔光**（3px 描边 + 1.5px 模糊）。
-///
-/// ## 「模糊但没色」——这是唯一被接受的画法
-///
-/// 用户原话：「**我要模糊透明！即模糊但是没色**」。所以这里的"边"只有两件事：
-/// **模糊**（材质在边缘上的厚度感）+ **无色**（不带任何色相）。
-///
-/// 为什么"无色"是关键：之前被否的五种画法（灰白细边 / 顶亮底暗渐变 /
-/// 边缘白雾 / 三层同心线 / 莫奈取色）**全都带着颜色**。有色时，颜色会和壁纸的
-/// 色相互相竞争——深了显脏、浅了显跳。去掉颜色之后它就不参与竞争，只剩明暗差，
-/// 视觉上退成"光在边缘上晕开"，正是毛玻璃该有的样子。
-///
-/// 模糊半径 2.6px + 4px 描边：不加模糊的话这层就是一条线，之前用户直接判"廉价"；
-/// 加了之后边缘变成一条有厚度的光带，才是"通透的玻璃"。
-///
-/// 参数是按「**更淡 + 更弥散**」调出来的（用户反馈）：alpha ×0.85、描边 4px、
-/// 模糊 2.6px。描边和模糊**同比例放大**——只加模糊不加宽，晕开范围大了但
-/// 中心的量没变，反而更实。
-///
-/// ## 只能画在内侧
-///
-/// 窗口区域正好裁在卡片边界上，画到外面的部分会被直接切掉
-/// （见 [CardView.build] 里的说明），所以 `deflate(1)` 是必要的。
-class _AcrylicBorderPainter extends CustomPainter {
-  const _AcrylicBorderPainter({
+/// 内缩 1px 的抗锯齿莫奈圆角细边框。
+class _MonetBorderPainter extends CustomPainter {
+  const _MonetBorderPainter({
     required this.radius,
-    required this.base,
-    required this.bright,
+    required this.color,
   });
 
   final double radius;
-
-  /// 基准边色：由 `CardView._edge()` 给出，**只有黑或白**（0x14000000 /
-  /// 0x1FFFFFFF），不带任何色相——这是"没色"的来源。
-  final Color base;
-
-  /// 底色是否偏亮。亮底上的白色柔光看不见，所以要换成黑的。
-  final bool bright;
+  final Color color;
 
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
+    final r = math.max(0.0, radius - 1.0);
     canvas.drawRRect(
-      RRect.fromRectAndRadius(rect.deflate(1), Radius.circular(radius)),
+      RRect.fromRectAndRadius(rect.deflate(1.0), Radius.circular(r)),
       Paint()
         ..style = PaintingStyle.stroke
-        // 描边和模糊**一起**加宽：用户要「多弥散一点」。只加模糊不加宽的话，
-        // 晕开范围变大了但中心的量没变，看起来反而更实；两者同比例放大
-        // 才是把这一层"摊开"而不是"加粗"。
-        ..strokeWidth = 4
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.6)
-        // 更淡：×0.85（原来 ×1.15）。柔光是"氛围"而不是"线"，
-        // 存在感太强就会重新变成描边——那正是前几轮被否的东西。
-        // 亮底用黑柔光时压到 0.6：浅色卡上深边的可见度本来就比深底上的
-        // 白边高，不压会显得"描边加重"。
-        ..color = base.withValues(
-          alpha: (base.a * (bright ? 0.6 : 0.85)).clamp(0.0, 1.0),
-        ),
+        ..strokeWidth = 1.0
+        ..color = color,
     );
   }
 
   @override
-  bool shouldRepaint(_AcrylicBorderPainter old) =>
-      old.radius != radius || old.base != base || old.bright != bright;
+  bool shouldRepaint(_MonetBorderPainter old) =>
+      old.radius != radius || old.color != color;
 }
 
 /// 毛玻璃底：只取壁纸里属于这张卡片的那一块。
@@ -596,30 +557,33 @@ class _WallpaperSlicePainter extends CustomPainter {
         Radius.circular(radius),
       ));
     }
-    final k = Wallpaper.scale;
+    final logical = Wallpaper.imageLogicalSize;
+    final kx = logical.width > 0 ? image.width / logical.width : Wallpaper.scale;
+    final ky =
+        logical.height > 0 ? image.height / logical.height : Wallpaper.scale;
     // 卡片可能有一部分在屏幕外（拖到边上时），源矩形先按图像边界裁一下
     final full = Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble());
     final src = Rect.fromLTWH(
-      cardOrigin.dx * k,
-      cardOrigin.dy * k,
-      size.width * k,
-      size.height * k,
+      cardOrigin.dx * kx,
+      cardOrigin.dy * ky,
+      size.width * kx,
+      size.height * ky,
     ).intersect(full);
     if (src.isEmpty) return;
 
     // 源矩形被裁过时，目标矩形要按同样的比例收，否则壁纸会错位
     final dst = Rect.fromLTWH(
-      src.left / k - cardOrigin.dx,
-      src.top / k - cardOrigin.dy,
-      src.width / k,
-      src.height / k,
+      src.left / kx - cardOrigin.dx,
+      src.top / ky - cardOrigin.dy,
+      src.width / kx,
+      src.height / ky,
     );
     canvas.drawImageRect(
       image,
       src,
       dst,
       Paint()
-        ..filterQuality = FilterQuality.low
+        ..filterQuality = FilterQuality.medium
         ..color = Color.fromRGBO(0, 0, 0, opaqueAt.clamp(0.0, 1.0)),
     );
   }

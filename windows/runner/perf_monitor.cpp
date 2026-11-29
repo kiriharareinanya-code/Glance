@@ -27,6 +27,7 @@
 #include "perf_monitor.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -42,11 +43,75 @@ unsigned long long FileTimeToUll(const FILETIME& ft) {
   return u.QuadPart;
 }
 
+flutter::EncodableMap MakePerfMap(double cpu,
+                                  double gpu,
+                                  double disk,
+                                  unsigned long long mem_used,
+                                  unsigned long long mem_total,
+                                  double down_bps,
+                                  double up_bps) {
+  auto dbl = [](double v) { return flutter::EncodableValue(v); };
+  auto u64 = [](unsigned long long v) {
+    return flutter::EncodableValue(static_cast<int64_t>(v));
+  };
+  return flutter::EncodableMap{
+      {flutter::EncodableValue("cpu"), dbl(cpu)},
+      {flutter::EncodableValue("gpu"), dbl(gpu)},
+      {flutter::EncodableValue("disk"), dbl(disk)},
+      {flutter::EncodableValue("memUsed"), u64(mem_used)},
+      {flutter::EncodableValue("memTotal"), u64(mem_total)},
+      {flutter::EncodableValue("down"), dbl(down_bps)},
+      {flutter::EncodableValue("up"), dbl(up_bps)},
+  };
+}
+
 }  // namespace
 
 PerfMonitor& PerfMonitor::Instance() {
   static PerfMonitor instance;
   return instance;
+}
+
+PerfMonitor::PerfMonitor()
+    : cached_(MakePerfMap(-1.0, -1.0, -1.0, 0, 0, -1.0, -1.0)) {}
+
+PerfMonitor::~PerfMonitor() {
+  stop_.store(true);
+  wake_cv_.notify_all();
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+  PdhReset();
+}
+
+void PerfMonitor::EnsureWorker() {
+  if (started_.exchange(true)) return;
+  worker_ = std::thread([this] { WorkerLoop(); });
+}
+
+void PerfMonitor::WorkerLoop() {
+  while (!stop_.load()) {
+    const unsigned long long now_ms = GetTickCount64();
+    const unsigned long long last_ms =
+        last_request_ms_.load(std::memory_order_relaxed);
+    if (last_ms > 0 && (now_ms - last_ms) <= 10000ULL) {
+      auto snap = CollectOnce();
+      {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        cached_ = std::move(snap);
+      }
+    }
+    std::unique_lock<std::mutex> lk(wake_mutex_);
+    wake_cv_.wait_for(lk, std::chrono::milliseconds(1500),
+                      [this] { return stop_.load(); });
+  }
+}
+
+flutter::EncodableMap PerfMonitor::Snapshot() {
+  last_request_ms_.store(GetTickCount64(), std::memory_order_relaxed);
+  EnsureWorker();
+  std::lock_guard<std::mutex> lock(cache_mutex_);
+  return cached_;
 }
 
 // ---- PDH：GPU / 磁盘 ----
@@ -144,8 +209,7 @@ double PerfMonitor::DiskActivity() {
   return activity;
 }
 
-flutter::EncodableMap PerfMonitor::Snapshot() {
-  std::lock_guard<std::mutex> lock(mutex_);
+flutter::EncodableMap PerfMonitor::CollectOnce() {
   const unsigned long long now_ms = GetTickCount64();
   const bool first = !has_prev_;
 
@@ -238,18 +302,5 @@ flutter::EncodableMap PerfMonitor::Snapshot() {
   has_prev_ = true;
   prev_tick_ms_ = now_ms;
 
-  auto dbl = [](double v) { return flutter::EncodableValue(v); };
-  auto u64 = [](unsigned long long v) {
-    return flutter::EncodableValue(static_cast<int64_t>(v));
-  };
-  flutter::EncodableMap out{
-      {flutter::EncodableValue("cpu"), dbl(cpu)},
-      {flutter::EncodableValue("gpu"), dbl(gpu)},
-      {flutter::EncodableValue("disk"), dbl(disk)},
-      {flutter::EncodableValue("memUsed"), u64(mem_used)},
-      {flutter::EncodableValue("memTotal"), u64(mem_total)},
-      {flutter::EncodableValue("down"), dbl(down_bps)},
-      {flutter::EncodableValue("up"), dbl(up_bps)},
-  };
-  return out;
+  return MakePerfMap(cpu, gpu, disk, mem_used, mem_total, down_bps, up_bps);
 }

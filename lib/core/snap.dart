@@ -79,6 +79,59 @@ int _jsRound(double v) => (v + 0.5).floor();
 
 double clamp(double v, double min, double max) => v < min ? min : (v > max ? max : v);
 
+class DesktopGrid {
+  final double originX;
+  final double originY;
+  final double stepX;
+  final double stepY;
+
+  const DesktopGrid({
+    required this.originX,
+    required this.originY,
+    required this.stepX,
+    required this.stepY,
+  });
+}
+
+/// 将坐标对齐到最近的 Windows 桌面网格点，并可选夹取在 [minX..maxX] / [minY..maxY] 内。
+({double x, double y}) snapToDesktopGrid(
+  double x,
+  double y,
+  DesktopGrid grid, {
+  double? minX,
+  double? minY,
+  double? maxX,
+  double? maxY,
+}) {
+  double snapAxis(double v, double origin, double step, double? lo, double? hi) {
+    if (step <= 0) {
+      if (lo != null && hi != null && hi >= lo) return clamp(v, lo, hi);
+      return v;
+    }
+    var g = origin + ((v - origin) / step).round() * step;
+    if (lo != null && hi != null && hi >= lo) {
+      if (g < lo) {
+        final shifted = g + ((lo - g) / step).ceil() * step;
+        g = shifted <= hi ? shifted : lo;
+      } else if (g > hi) {
+        final shifted = g - ((g - hi) / step).ceil() * step;
+        g = shifted >= lo ? shifted : hi;
+      }
+      g = clamp(g, lo, hi);
+    } else if (lo != null && g < lo) {
+      g += ((lo - g) / step).ceil() * step;
+    } else if (hi != null && g > hi) {
+      g -= ((g - hi) / step).ceil() * step;
+    }
+    return g;
+  }
+
+  return (
+    x: snapAxis(x, grid.originX, grid.stepX, minX, maxX),
+    y: snapAxis(y, grid.originY, grid.stepY, minY, maxY),
+  );
+}
+
 /// [moving] 拖动中卡片的候选位置；[others] 其它卡片。
 SnapResult resolve(
   Rect moving,
@@ -86,6 +139,7 @@ SnapResult resolve(
   double threshold = 10,
   double gutter = 12,
   ({double w, double h})? bounds,
+  DesktopGrid? desktopGrid,
 }) {
   _Slot? bestX;
   _Slot? bestY;
@@ -148,6 +202,20 @@ SnapResult resolve(
 
   var x = bestX != null ? bestX!.value : moving.x;
   var y = bestY != null ? bestY!.value : moving.y;
+
+  if (desktopGrid != null) {
+    final g = snapToDesktopGrid(
+      x,
+      y,
+      desktopGrid,
+      minX: bounds != null ? 0 : null,
+      minY: bounds != null ? 0 : null,
+      maxX: bounds != null ? math.max(0, bounds.w - moving.w) : null,
+      maxY: bounds != null ? math.max(0, bounds.h - moving.h) : null,
+    );
+    x = g.x;
+    y = g.y;
+  }
 
   // 不做屏幕边缘吸附，但必须夹在画布内，否则卡片会拖丢
   if (bounds != null) {
@@ -223,6 +291,7 @@ List<Guide> _dedupeGuides(List<Guide> guides) {
   Rect area, {
   double margin = 40,
   math.Random? random,
+  DesktopGrid? desktopGrid,
 }) {
   const step = 28.0;
   bool overlaps(Rect r) => others.any((o) =>
@@ -234,6 +303,40 @@ List<Guide> _dedupeGuides(List<Guide> guides) {
   final maxX = area.x + area.w - margin - size.w;
   final maxY = area.y + area.h - margin - size.h;
 
+  if (desktopGrid != null &&
+      desktopGrid.stepX > 0 &&
+      desktopGrid.stepY > 0) {
+    List<double> gridCoords(double origin, double s, double lo, double hi) {
+      if (hi < lo) return const [];
+      final startK = ((lo - origin) / s).ceil();
+      final endK = ((hi - origin) / s).floor();
+      return [for (var k = startK; k <= endK; k++) origin + k * s];
+    }
+
+    var xs = gridCoords(desktopGrid.originX, desktopGrid.stepX, minX, maxX);
+    var ys = gridCoords(desktopGrid.originY, desktopGrid.stepY, minY, maxY);
+    if (xs.isEmpty || ys.isEmpty) {
+      xs = gridCoords(
+        desktopGrid.originX,
+        desktopGrid.stepX,
+        area.x,
+        math.max(area.x, area.right - size.w),
+      );
+      ys = gridCoords(
+        desktopGrid.originY,
+        desktopGrid.stepY,
+        area.y,
+        math.max(area.y, area.bottom - size.h),
+      );
+    }
+    for (final y in ys) {
+      for (final x in xs.reversed) {
+        final cand = Rect(x, y, size.w, size.h);
+        if (!overlaps(cand)) return (x: x, y: y);
+      }
+    }
+  }
+
   for (var y = minY; y <= maxY; y += step) {
     for (var x = maxX; x >= minX; x -= step) {
       final cand = Rect(x, y, size.w, size.h);
@@ -244,9 +347,113 @@ List<Guide> _dedupeGuides(List<Guide> guides) {
   final rnd = random ?? math.Random();
   final loX = math.min(minX, maxX), hiX = math.max(minX, maxX);
   final loY = math.min(minY, maxY), hiY = math.max(minY, maxY);
-  return (
-    x: clamp(hiX - rnd.nextDouble() * 160, loX, hiX),
-    y: clamp(loY + rnd.nextDouble() * 160, loY, hiY),
+  final fallbackX = clamp(hiX - rnd.nextDouble() * 160, loX, hiX);
+  final fallbackY = clamp(loY + rnd.nextDouble() * 160, loY, hiY);
+  if (desktopGrid != null) {
+    return snapToDesktopGrid(
+      fallbackX,
+      fallbackY,
+      desktopGrid,
+      minX: area.x,
+      minY: area.y,
+      maxX: math.max(area.x, area.right - size.w),
+      maxY: math.max(area.y, area.bottom - size.h),
+    );
+  }
+  return (x: fallbackX, y: fallbackY);
+}
+
+/// 若卡片与障碍物重叠或需要对齐桌面网格，返回最近的合法新坐标；无需移动则返回 null。
+({double x, double y})? relocateOffObstacles(
+  Rect card,
+  List<Rect> obstacles,
+  Rect area, {
+  DesktopGrid? desktopGrid,
+}) {
+  final minX = area.x;
+  final minY = area.y;
+  final maxX = math.max(area.x, area.right - card.w);
+  final maxY = math.max(area.y, area.bottom - card.h);
+
+  bool inArea(double x, double y) =>
+      x >= minX - 0.5 && x <= maxX + 0.5 && y >= minY - 0.5 && y <= maxY + 0.5;
+
+  bool overlaps(double x, double y) {
+    final r = Rect(x, y, card.w, card.h);
+    for (final o in obstacles) {
+      if (r.x < o.right &&
+          r.right > o.x &&
+          r.y < o.bottom &&
+          r.bottom > o.y) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  var baseX = clamp(card.x, minX, maxX);
+  var baseY = clamp(card.y, minY, maxY);
+  if (desktopGrid != null) {
+    final aligned = snapToDesktopGrid(
+      baseX,
+      baseY,
+      desktopGrid,
+      minX: minX,
+      minY: minY,
+      maxX: maxX,
+      maxY: maxY,
+    );
+    baseX = aligned.x;
+    baseY = aligned.y;
+  }
+
+  if (!overlaps(baseX, baseY)) {
+    if ((baseX - card.x).abs() < 0.5 && (baseY - card.y).abs() < 0.5) {
+      return null;
+    }
+    return (x: baseX, y: baseY);
+  }
+
+  final stepX =
+      (desktopGrid != null && desktopGrid.stepX > 0) ? desktopGrid.stepX : 20.0;
+  final stepY =
+      (desktopGrid != null && desktopGrid.stepY > 0) ? desktopGrid.stepY : 20.0;
+  final maxRings = math.max(
+    ((area.w / stepX).ceil()),
+    ((area.h / stepY).ceil()),
+  ).clamp(1, 60);
+
+  ({double x, double y})? best;
+  var bestDist2 = double.infinity;
+
+  for (var ring = 1; ring <= maxRings; ring++) {
+    for (var dy = -ring; dy <= ring; dy++) {
+      for (var dx = -ring; dx <= ring; dx++) {
+        if (dx.abs() != ring && dy.abs() != ring) continue;
+        final cx = baseX + dx * stepX;
+        final cy = baseY + dy * stepY;
+        if (!inArea(cx, cy)) continue;
+        final clampedX = clamp(cx, minX, maxX);
+        final clampedY = clamp(cy, minY, maxY);
+        if (overlaps(clampedX, clampedY)) continue;
+        final ddx = clampedX - card.x;
+        final ddy = clampedY - card.y;
+        final d2 = ddx * ddx + ddy * ddy;
+        if (d2 < bestDist2) {
+          bestDist2 = d2;
+          best = (x: clampedX, y: clampedY);
+        }
+      }
+    }
+    if (best != null) return best;
+  }
+
+  return findFreeSpot(
+    PxRect(card.w, card.h),
+    obstacles,
+    area,
+    margin: 16,
+    desktopGrid: desktopGrid,
   );
 }
 

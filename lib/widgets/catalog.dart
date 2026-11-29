@@ -6,8 +6,10 @@ library;
 
 import 'builtin/basic.dart';
 import 'builtin/calendar.dart';
+import 'builtin/countdown.dart';
 import 'builtin/lyrics.dart';
 import 'builtin/perf.dart';
+import 'builtin/pomodoro.dart';
 import 'builtin/weather.dart';
 import 'context.dart';
 import 'spec.dart';
@@ -22,6 +24,7 @@ abstract class BuiltinController {
   void mount();
   void unmount() => ctx.unmount();
   void onSettingsChange() {}
+  void onThemeChange() {}
 }
 
 /// 组件工厂。id 必须是 [kBuiltinSpecs] 里的一个。
@@ -39,6 +42,10 @@ BuiltinController createBuiltinController(String id, WidgetContext ctx) {
       return LyricsWidget(ctx);
     case 'perf':
       return PerfWidget(ctx);
+    case 'countdown':
+      return CountdownWidget(ctx);
+    case 'pomodoro':
+      return PomodoroWidget(ctx);
     default:
       throw ArgumentError('未知内置组件：$id');
   }

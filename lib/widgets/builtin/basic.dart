@@ -19,11 +19,10 @@ import '../kit.dart'
     show HoverIconBtn, NodeIcon, TapFeedback, nodeColor, nodeWeight, withGaps;
 
 // ---------------------------------------------------------------------------
-// 时钟：每秒重绘一次。
+// 时钟：每秒检查，显示内容或外观变化时重绘。
 //
-// 数字的切换动效走"机械翻页"（FlipTransition，原 trans: 'flip'）：
-// 上半页翻下去、下半页翻上来，时分秒三位各自独立翻，节奏一致。日期和星期
-// 不是数字，保持交叉淡入（原 trans: true）。
+// 数字的切换动效走「逐位纵滚淡入」（FlipTransition，仅发生变化的那一位平滑滚动）；
+// 日期和星期保持交叉淡入（原 trans: true）。
 //
 // 两套排版：
 //   - 3x3（够高够方）：仿安卓锁屏那种"时/分各占一行"的堆叠大字；
@@ -32,8 +31,11 @@ import '../kit.dart'
 // ---------------------------------------------------------------------------
 
 class ClockWidget extends BuiltinController {
-  ClockWidget(super.ctx);
+  ClockWidget(super.ctx, {DateTime Function()? now})
+    : _now = now ?? DateTime.now;
 
+  final DateTime Function() _now;
+  Record? _lastSignature;
   String? _timer;
 
   static String _two(int n) => n < 10 ? '0$n' : '$n';
@@ -47,7 +49,10 @@ class ClockWidget extends BuiltinController {
     ctx.onCleanup(() => ctx.clearTimer(_timer!));
   }
 
-  /// 机械翻页数字（原 trans: 'flip'）
+  @override
+  void onThemeChange() => draw();
+
+  /// 纵滚过渡数字：多位数字按每位独立滚动，只有变化的那一位会动画
   Widget _flipDigit(String v, double size, int weight, Color color,
       {double? lh}) {
     final style = TextStyle(
@@ -58,10 +63,23 @@ class ClockWidget extends BuiltinController {
       height: lh,
       fontFeatures: const [FontFeature.tabularFigures()],
     );
-    return FlipTransition(
-      value: v,
-      animate: ctx.animate,
-      textBuilder: (val) => Text(val, style: style),
+    if (v.length <= 1) {
+      return FlipTransition(
+        value: v,
+        animate: ctx.animate,
+        textBuilder: (val) => Text(val, style: style),
+      );
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < v.length; i++)
+          FlipTransition(
+            value: v[i],
+            animate: ctx.animate,
+            textBuilder: (val) => Text(val, style: style),
+          ),
+      ],
     );
   }
 
@@ -87,14 +105,36 @@ class ClockWidget extends BuiltinController {
   }
 
   void draw() {
-    final now = DateTime.now();
+    final now = _now();
+    final seconds = ctx.settings['seconds'] == true;
+    final hour24 = ctx.settings['hour24'] == true;
     var h = now.hour;
     var suffix = '';
-    if (ctx.settings['hour24'] != true) {
+    if (!hour24) {
       suffix = h < 12 ? 'AM' : 'PM';
       h = h % 12;
       if (h == 0) h = 12;
     }
+
+    // Records 按值比较；隐藏的秒数不参与，仍以 1Hz 检查主题和布局变化。
+    final signature = (
+      h,
+      now.minute,
+      seconds ? now.second : null,
+      suffix,
+      now.month,
+      now.day,
+      now.weekday,
+      seconds,
+      hour24,
+      ctx.themeAccent,
+      ctx.animate,
+      ctx.grid.cols,
+      ctx.grid.rows,
+      ctx.size,
+    );
+    if (signature == _lastSignature) return;
+    _lastSignature = signature;
 
     const weeks = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
     final week = weeks[now.weekday % 7];
@@ -106,12 +146,11 @@ class ClockWidget extends BuiltinController {
     final accent = nodeColor(accentHex);
 
     Widget body(Color fg) {
-      // 日期行装进一个用主题色打底的圆角胶囊（Material 3 Expressive 的
-      // tonal chip 手法），不再是两段裸文字。
+      // 日期行装进一个用主题色打底的轻量圆角胶囊，不再是两段裸文字。
       final dateRow = Container(
         padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 10),
         decoration: BoxDecoration(
-          color: nodeColor('$accentHex 1F'.replaceAll(' ', '')),
+          color: accent.withValues(alpha: 0.11),
           borderRadius: BorderRadius.circular(14),
         ),
         child: Row(
@@ -122,8 +161,8 @@ class ClockWidget extends BuiltinController {
                 height: 5,
                 decoration:
                     BoxDecoration(color: accent, borderRadius: BorderRadius.circular(3))),
-            _fadeText('${now.month} 月 ${now.day} 日', 13, 0.7, fg),
-            _fadeText(week, 13, 0.7, fg),
+            _fadeText('${now.month} 月 ${now.day} 日', 13, 0.78, fg),
+            _fadeText(week, 13, 0.78, fg),
           ], 7, horizontal: true),
         ),
       );
@@ -144,8 +183,18 @@ class ClockWidget extends BuiltinController {
         ];
         if (ctx.settings['seconds'] == true) {
           minuteRow.add(Padding(
-            padding: const EdgeInsets.only(left: 8),
-            child: _flipDigit(_two(now.second), 20, 400, fg.withValues(alpha: 0.4)),
+            padding: const EdgeInsets.only(left: 8, bottom: 6),
+            child: Text(
+              _two(now.second),
+              style: TextStyle(
+                fontFamily: _font,
+                fontSize: 20,
+                fontWeight: nodeWeight(400),
+                color: fg.withValues(alpha: 0.4),
+                height: 1.0,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
           ));
         }
         if (suffix.isNotEmpty) {
@@ -163,7 +212,8 @@ class ClockWidget extends BuiltinController {
           mainAxisAlignment: MainAxisAlignment.center,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: withGaps([
-            _flipDigit(_two(h), stackSize, 300, accent, lh: 0.85),
+            _flipDigit(_two(h), stackSize, 300, fg.withValues(alpha: 0.94),
+                lh: 0.85),
             Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 mainAxisSize: MainAxisSize.min,
@@ -176,10 +226,10 @@ class ClockWidget extends BuiltinController {
       // 横排走不到窄卡片（上面 stacked 已经把 width<190 接走了），
       // 所以这里按格数选字号就够了。
       final big = ctx.grid.cols >= 3 ? 58.0 : 44.0;
-      // 时:分拆成三个独立节点：小时粗体+默认色，冒号 0.35 透明度弱化成分隔符，
+      // 时:分拆成三个独立节点：小时粗体+默认色，冒号 0.30 透明度弱化成分隔符，
       // 分钟用细体 + ACCENT 上色收尾。
       final timeRow = <Widget>[
-        _flipDigit(_two(h), big, 900, accent, lh: 1.0),
+        _flipDigit(_two(h), big, 800, fg, lh: 1.0),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 2),
           child: Text(':',
@@ -187,7 +237,7 @@ class ClockWidget extends BuiltinController {
                   fontFamily: _font,
                   fontSize: big,
                   fontWeight: FontWeight.w300,
-                  color: fg.withValues(alpha: 0.35),
+                  color: fg.withValues(alpha: 0.30),
                   height: 1.0,
                   fontFeatures: const [FontFeature.tabularFigures()])),
         ),
@@ -195,10 +245,18 @@ class ClockWidget extends BuiltinController {
       ];
       if (ctx.settings['seconds'] == true) {
         timeRow.add(Padding(
-          padding: const EdgeInsets.only(left: 4),
-          child: _flipDigit(
-              _two(now.second), (big * 0.42).roundToDouble(), 400,
-              fg.withValues(alpha: 0.45)),
+          padding: const EdgeInsets.only(left: 5, bottom: 3),
+          child: Text(
+            _two(now.second),
+            style: TextStyle(
+              fontFamily: _font,
+              fontSize: (big * 0.42).roundToDouble(),
+              fontWeight: nodeWeight(400),
+              color: fg.withValues(alpha: 0.45),
+              height: 1.0,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
         ));
       }
       if (suffix.isNotEmpty) {
@@ -328,7 +386,7 @@ class TodoWidget extends BuiltinController {
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 6),
       decoration: BoxDecoration(
-        color: nodeColor(done ? '#FFFFFF08' : '#FFFFFF12'),
+        color: fg.withValues(alpha: done ? 0.035 : 0.075),
         borderRadius: BorderRadius.circular(8),
       ),
       child: Column(
@@ -364,7 +422,7 @@ class TodoWidget extends BuiltinController {
                 ),
               ),
               // 倒计时徽章：完成态和编辑态不显示（编辑条里有完整日期信息）
-              if (!done && !editing && days != null) _dueBadge(days),
+              if (!done && !editing && days != null) _dueBadge(days, fg),
               // 日历图标 = 加日期入口：点一下落"今天"并展开步进条，再点收起
               HoverIconBtn(
                 icon: 'calendar',
@@ -387,8 +445,15 @@ class TodoWidget extends BuiltinController {
                   draw();
                 },
               ),
-              TapFeedback(
+              HoverIconBtn(
+                icon: 'close',
+                size: 13,
+                color: fg,
                 animate: ctx.animate,
+                idleAlpha: 0.36,
+                hoverAlpha: 0.90,
+                hitW: 20,
+                hitH: 20,
                 onTap: () {
                   items = items
                       .where((x) => x['id'] != item['id'])
@@ -398,22 +463,6 @@ class TodoWidget extends BuiltinController {
                   _save();
                   draw();
                 },
-                child: Container(
-                  width: 18,
-                  height: 18,
-                  decoration: BoxDecoration(
-                    color: nodeColor('#D9000000'),
-                    borderRadius: BorderRadius.circular(9),
-                  ),
-                  child: Center(
-                    child: NodeIcon(
-                      name: 'close',
-                      size: 12,
-                      color: Colors.white,
-                      animate: ctx.animate,
-                    ),
-                  ),
-                ),
               ),
             ], 8, horizontal: true),
           ),
@@ -428,31 +477,30 @@ class TodoWidget extends BuiltinController {
 
   /// 倒计时徽章：今天/明天 accent 绿、剩N天中性、超N天暖红（中文惯例：
   /// 临近=提示、过期=警示，颜色跟内容语义走而不是跟着主题走）。
-  Widget _dueBadge(int days) {
+  Widget _dueBadge(int days, Color fg) {
     final String text;
-    final String bgHex;
-    final String fgHex;
+    final Color bg;
+    final Color textColor;
     if (days == 0 || days == 1) {
       text = days == 0 ? '今天' : '明天';
-      bgHex = '#7CE38B26';
-      fgHex = '#7CE38B';
+      bg = nodeColor('#7CE38B26');
+      textColor = nodeColor('#7CE38B');
     } else if (days > 1) {
       text = '剩$days天';
-      bgHex = '#FFFFFF14';
-      fgHex = '#FFFFFF9E';
+      bg = fg.withValues(alpha: 0.08);
+      textColor = fg.withValues(alpha: 0.60);
     } else {
       text = '超${-days}天';
-      bgHex = '#FF7A7A26';
-      fgHex = '#FF7A7A';
+      bg = nodeColor('#FF7A7A26');
+      textColor = nodeColor('#FF7A7A');
     }
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 6),
       decoration: BoxDecoration(
-        color: nodeColor(bgHex),
+        color: bg,
         borderRadius: BorderRadius.circular(7),
       ),
-      child: Text(text,
-          style: TextStyle(fontSize: 10.5, color: nodeColor(fgHex))),
+      child: Text(text, style: TextStyle(fontSize: 10.5, color: textColor)),
     );
   }
 
@@ -479,7 +527,7 @@ class TodoWidget extends BuiltinController {
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 6),
       decoration: BoxDecoration(
-        color: nodeColor('#FFFFFF0A'),
+        color: fg.withValues(alpha: 0.06),
         borderRadius: BorderRadius.circular(7),
       ),
       child: Row(
@@ -535,7 +583,7 @@ class TodoWidget extends BuiltinController {
         width: 22,
         height: 22,
         decoration: BoxDecoration(
-          color: nodeColor('#FFFFFF14'),
+          color: fg.withValues(alpha: 0.09),
           borderRadius: BorderRadius.circular(6),
         ),
         child: Center(
@@ -630,7 +678,7 @@ class TodoWidget extends BuiltinController {
                       width: 4,
                       height: 4,
                       decoration: BoxDecoration(
-                          color: nodeColor('#7CE38B'),
+                          color: nodeColor(ctx.themeAccent ?? '#7CC7FF'),
                           borderRadius: BorderRadius.circular(2)),
                     ),
                     Flexible(
@@ -638,8 +686,8 @@ class TodoWidget extends BuiltinController {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
                               color: fg)),
                     ),
                   ], 7, horizontal: true),
@@ -650,12 +698,12 @@ class TodoWidget extends BuiltinController {
                 padding:
                     const EdgeInsets.symmetric(vertical: 2, horizontal: 7),
                 decoration: BoxDecoration(
-                  color: nodeColor('#FFFFFF12'),
+                  color: fg.withValues(alpha: 0.08),
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(left > 0 ? '$left 项未完成' : '全部完成',
                     style: TextStyle(
-                        fontSize: 11, color: fg.withValues(alpha: 0.6))),
+                        fontSize: 11, color: fg.withValues(alpha: 0.54))),
               ),
             ],
           ),
@@ -669,6 +717,11 @@ class TodoWidget extends BuiltinController {
   /// 勾选项变化下次绘制生效
   @override
   void onSettingsChange() {
+    if (_drawn) draw();
+  }
+
+  @override
+  void onThemeChange() {
     if (_drawn) draw();
   }
 }

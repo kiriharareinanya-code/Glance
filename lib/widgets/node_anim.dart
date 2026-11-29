@@ -11,14 +11,14 @@ library;
 import 'package:flutter/material.dart';
 
 /// 属性过渡时长（底色 / 文字 / 颜色统一）
-const Duration kNodeAnimDuration = Duration(milliseconds: 260);
+const Duration kNodeAnimDuration = Duration(milliseconds: 300);
 
 /// 图标形变时长。形变是"换了形状"，幅度比改个颜色大，给多一点时间——
 /// 但不超过属性过渡的两倍，否则同一个勾选动作里两段动画会显得不是一套
 const Duration kNodeMorphDuration = Duration(milliseconds: 360);
 
-/// 属性过渡曲线：缓出，末段减速，视觉上"到位"比实际早一点
-const Curve kNodeAnimCurve = Curves.easeOutCubic;
+/// 属性过渡曲线：Material 3 Emphasized Decelerate（快起长稳）
+const Curve kNodeAnimCurve = Cubic(0.05, 0.7, 0.1, 1.0);
 
 /// 颜色变化时做过渡的包装器。
 ///

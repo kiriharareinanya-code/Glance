@@ -12,6 +12,14 @@ import '../core/logger.dart';
 import '../core/monitor.dart';
 import '../core/snap.dart' as snap;
 
+typedef DesktopLayoutData = ({
+  int gridW,
+  int gridH,
+  int originX,
+  int originY,
+  List<({int x, int y, int w, int h})> icons,
+});
+
 class NativeBridge {
   static const MethodChannel _channel = MethodChannel('vectra/native');
 
@@ -61,6 +69,53 @@ class NativeBridge {
   static Future<void> setDragging(bool on) =>
       _channel.invokeMethod<void>('setDragging', on);
 
+  /// 获取或复用一张卡片对应的独立原生小窗，返回其 Flutter viewId（失败返回 -1）。
+  static Future<int> tileAcquire({
+    required String id,
+    required int engineId,
+    required int x,
+    required int y,
+    required int w,
+    required int h,
+    required int radius,
+  }) async =>
+      await _channel.invokeMethod<int>('tileAcquire', {
+        'id': id,
+        'engineId': engineId,
+        'x': x,
+        'y': y,
+        'w': w,
+        'h': h,
+        'radius': radius,
+      }) ??
+      -1;
+
+  /// 更新已激活卡片小窗的物理像素边界与圆角。
+  static Future<void> tileUpdateBounds({
+    required String id,
+    required int x,
+    required int y,
+    required int w,
+    required int h,
+    required int radius,
+  }) =>
+      _channel.invokeMethod<void>('tileUpdateBounds', {
+        'id': id,
+        'x': x,
+        'y': y,
+        'w': w,
+        'h': h,
+        'radius': radius,
+      });
+
+  /// 释放卡片小窗（隐藏并回收到原生空闲池，不销毁 FlutterView）。
+  static Future<void> tileRelease(String id) =>
+      _channel.invokeMethod<void>('tileRelease', id);
+
+  /// 控制全屏对齐辅助线覆盖层的显隐（仅拖拽时显示，全程鼠标穿透）。
+  static Future<void> setGuidesOverlay(bool show) =>
+      _channel.invokeMethod<void>('setGuidesOverlay', show);
+
   /// 显示器插拔后 native 通知这边（磁贴窗口已重摆到新虚拟屏），
   /// 用来迁移卡片、刷新壁纸。
   ///
@@ -77,12 +132,22 @@ class NativeBridge {
     _onThemeChanged = handler;
   }
 
+  /// 系统壁纸变更（native 的 WM_SETTINGCHANGE / SPI_SETDESKWALLPAPER 推过来）。
+  static void onWallpaperChanged(VoidCallback? handler) {
+    if (handler != null) _ensureHandler();
+    _onWallpaperChanged = handler;
+  }
+
   /// 当前系统是否浅色（读注册表 AppsUseLightTheme）。
   static Future<bool> getSystemTheme() async =>
       await _channel.invokeMethod<bool>('getSystemTheme') ?? false;
 
+  /// 桌面磁贴是否可见（未被前景窗口完全遮挡）。不可见时冻结桌面层动画与周期任务。
+  static final ValueNotifier<bool> desktopVisible = ValueNotifier(true);
+
   static VoidCallback? _onDisplayChanged;
   static VoidCallback? _onThemeChanged;
+  static VoidCallback? _onWallpaperChanged;
   static bool _handlerInstalled = false;
 
   /// 通道只有一个 method call handler，多个回调登记到这里统一分发，
@@ -96,6 +161,16 @@ class NativeBridge {
           _onDisplayChanged?.call();
         case 'themeChanged':
           _onThemeChanged?.call();
+        case 'wallpaperChanged':
+          _onWallpaperChanged?.call();
+        case 'desktopVisibility':
+          final v = call.arguments == true;
+          if (desktopVisible.value != v) {
+            desktopVisible.value = v;
+          }
+        case 'windowHidden':
+          final key = call.arguments as String?;
+          if (key != null) NativeWindow._markHidden(key);
         case 'log':
           // C++ 侧的日志。native 自己不落盘（发布版没有控制台，printf 全丢），
           // 统一转到 Dart 这边进同一个日志文件。
@@ -199,6 +274,39 @@ class NativeBridge {
     return (x: m['x'] ?? 0, y: m['y'] ?? 0, w: m['w'] ?? 0, h: m['h'] ?? 0);
   }
 
+  /// Windows 桌面图标矩形列表及桌面图标网格尺寸/原点（虚拟屏物理像素）。
+  static Future<DesktopLayoutData?> getDesktopLayout() async {
+    try {
+      final m = await _channel.invokeMapMethod<String, Object?>(
+        'getDesktopLayout',
+      );
+      if (m == null) return null;
+      final rawIcons = (m['icons'] as List?) ?? const [];
+      final icons = <({int x, int y, int w, int h})>[];
+      for (final item in rawIcons) {
+        if (item is! Map) continue;
+        final w = (item['w'] as num?)?.toInt() ?? 0;
+        final h = (item['h'] as num?)?.toInt() ?? 0;
+        if (w <= 0 || h <= 0) continue;
+        icons.add((
+          x: (item['x'] as num?)?.toInt() ?? 0,
+          y: (item['y'] as num?)?.toInt() ?? 0,
+          w: w,
+          h: h,
+        ));
+      }
+      return (
+        gridW: (m['gridW'] as num?)?.toInt() ?? 0,
+        gridH: (m['gridH'] as num?)?.toInt() ?? 0,
+        originX: (m['originX'] as num?)?.toInt() ?? 0,
+        originY: (m['originY'] as num?)?.toInt() ?? 0,
+        icons: icons,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 窗口在虚拟屏幕中的物理像素范围。
   /// 磁贴窗口在虚拟屏里的位置（物理像素）+ 它当前的 DPI。
   ///
@@ -244,12 +352,23 @@ class NativeWindow {
     for (final w in const [panel]) w.key: ValueNotifier(false),
   };
 
-  static ValueNotifier<bool> visibilityOf(NativeWindow window) =>
-      _visibility[window.key] ?? ValueNotifier(false);
+  static ValueNotifier<bool> visibilityOf(NativeWindow window) {
+    NativeBridge._ensureHandler();
+    return _visibility[window.key] ?? ValueNotifier(false);
+  }
 
-  Future<void> show() {
+  static void _markHidden(String key) {
+    _visibility[key]?.value = false;
+  }
+
+  /// 先让 native 窗口真正显示出来，**再**把可见性置 true 去挂载内容树。
+  ///
+  /// 顺序不能反：内容树一挂载，入场动画（Md3Entrance 等）就开始计时。
+  /// 如果先置 true，动画会在窗口还藏着的时候跑完，用户看到窗口时
+  /// 已经是播完的静止画面——表现就是"控制面板的动画没了"。
+  Future<void> show() async {
+    await _channel.invokeMethod<void>('windowShow', key);
     _visibility[key]?.value = true;
-    return _channel.invokeMethod<void>('windowShow', key);
   }
 
   Future<void> hide() {

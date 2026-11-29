@@ -1,7 +1,10 @@
-# Lyricify 歌词逻辑全量移植（规格 + 进度）
+# Lyricify 歌词逻辑移植记录与契约
 
-本文件是移植工作的**唯一契约**：所有参与移植的人/agent 都按这里的目录、命名、
-接口约定写代码，不得自行发明结构。
+> 本文保留移植阶段的规格、进度与历史验证记录，数字不代表当前测试结果。
+> 当前磁贴调用 `LyricsFetcher130`，并未使用下文最初计划的通用 `LyricsEngine` 作为入口。
+> 当前行为以 [歌词链路](lyrics-pipeline.md) 为准；来源注释、关键方法与许可义务仍由契约检查保护。
+
+本文件记录移植工作的目录、命名和接口约定。修改移植代码时，应结合当前实现与 `tool/check_contracts.py` 核对依赖，保留许可和来源声明。
 
 ## 0. 来源与许可
 
@@ -22,7 +25,7 @@
 
 ## 1. 目标
 
-Glance（本仓库 `Vectra`）现有歌词链路是手写的：只有 LRC、只有网易云/酷狗/LRCLIB、
+移植开始时，Glance 的歌词链路是手写的：只有 LRC、只有网易云/酷狗/LRCLIB、
 只有逐行高亮。本次把 Lyricify 的歌词逻辑**全量**移植进来：
 
 - 全部歌词格式解析：LRC / QRC / KRC / YRC / TTML(Apple) / Spotify JSON / Musixmatch JSON /
@@ -349,7 +352,7 @@ C# 里 8 个源各自有 `namespace ...Providers.Web.Netease { public class Api 
 
 ```powershell
 $env:Path="$env:Path;C:\src\flutter\bin"
-cd C:\Users\81157\Documents\work\Vectra
+# 在 glance 项目根目录执行以下命令
 flutter analyze lib\lyrics\<你负责的子目录>   # 自己负责的目录必须 0 error
 flutter test test\lyrics\<你的测试文件>       # 必须全绿
 ```

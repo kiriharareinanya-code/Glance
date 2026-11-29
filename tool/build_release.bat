@@ -21,7 +21,7 @@ rem ---- paths ----
 set "ROOT=%~dp0.."
 set "RELEASE=%ROOT%\build\windows\x64\runner\Release"
 set "REDIST=%ROOT%\windows\redist"
-set "ISS_PORTABLE=%ROOT%\installer\vectra_portable.iss"
+set "ISS_PORTABLE=%ROOT%\installer\glance_portable.iss"
 set "OUT_DIR=%ROOT%\installer\out"
 
 rem ---- read version from pubspec.yaml (single source of truth) ----

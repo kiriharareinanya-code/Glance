@@ -18,11 +18,13 @@
 #include "flutter/generated_plugin_registrant.h"
 #include "accent.h"
 #include "desktop_capture.h"
+#include "desktop_icons.h"
 #include "hit_region.h"
 #include "view_window.h"
 #include "perf_monitor.h"
 #include "smtc.h"
 #include "splash_window.h"
+#include "tile_window.h"
 #include "utils.h"
 
 namespace {
@@ -50,7 +52,7 @@ constexpr UINT kRevealFallbackMs = 8000;
 // 用户按了显示桌面），就把磁贴抬回桌面带正上方——磁贴属于桌面层，桌面露出
 // 来的时候它也应该在。正常状态下桌面带在最底，定时器什么都不做。
 constexpr UINT_PTR kDesktopBandWatchTimer = 4;
-constexpr UINT kDesktopBandWatchMs = 200;
+constexpr UINT kDesktopBandWatchMs = 1000;
 
 // 开机自启走 HKCU 的 Run 键：不需要管理员权限，也不用装计划任务。
 constexpr const wchar_t kRunKeyPath[] =
@@ -202,6 +204,162 @@ bool KeepAboveDesktopBand(HWND hwnd) {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != FALSE;
 }
 
+// 缓存一份最近推送下来的卡片物理坐标矩形，与拖拽标记一起用于遮挡判断。
+std::vector<HitRect> g_card_rects;
+bool g_dragging = false;
+
+// 检查所有卡片矩形是否已被前景窗口（如全屏游戏、最大化浏览器/IDE）100% 遮挡。
+// 哪怕有半张卡片露在外面都返回 false，仅完全不可见时暂停渲染与周期任务。
+bool AreCardsOccluded(HWND hwnd) {
+  if (g_dragging) return false;
+
+  const auto tile_rects = TileWindow::ActiveScreenRects();
+  const bool use_tile_windows = !tile_rects.empty();
+  if (!use_tile_windows) {
+    if (!::IsWindowVisible(hwnd) || ::IsIconic(hwnd)) return true;
+    if (g_card_rects.empty()) return false;
+  }
+
+  // 缓存上次遮挡结果：只要前景窗口、其矩形和磁贴布局签名未变，跳过 GDI 区域计算
+  static bool s_cache_valid = false;
+  static HWND s_last_fg = nullptr;
+  static RECT s_last_fg_rc{};
+  static size_t s_last_tile_count = 0;
+  static uint64_t s_last_rects_hash = 0;
+  static bool s_last_occluded = false;
+
+  uint64_t rects_hash = 14695981039346656037ULL;
+  auto mix = [&](int32_t v) {
+    rects_hash ^= static_cast<uint64_t>(static_cast<uint32_t>(v));
+    rects_hash *= 1099511628211ULL;
+  };
+  const size_t tile_count =
+      use_tile_windows ? tile_rects.size() : g_card_rects.size();
+  if (use_tile_windows) {
+    for (const auto& rc : tile_rects) {
+      mix(rc.left);
+      mix(rc.top);
+      mix(rc.right);
+      mix(rc.bottom);
+    }
+  } else {
+    for (const auto& r : g_card_rects) {
+      mix(static_cast<int32_t>(r.x));
+      mix(static_cast<int32_t>(r.y));
+      mix(static_cast<int32_t>(r.w));
+      mix(static_cast<int32_t>(r.h));
+    }
+  }
+
+  HWND fg = ::GetForegroundWindow();
+  RECT fg_rc{};
+  if (fg && ::IsWindowVisible(fg) && !::IsIconic(fg)) {
+    if (FAILED(::DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &fg_rc,
+                                       sizeof(fg_rc)))) {
+      ::GetWindowRect(fg, &fg_rc);
+    }
+  }
+  if (s_cache_valid && fg == s_last_fg && ::EqualRect(&fg_rc, &s_last_fg_rc) &&
+      tile_count == s_last_tile_count && rects_hash == s_last_rects_hash) {
+    return s_last_occluded;
+  }
+
+  HRGN vis = ::CreateRectRgn(0, 0, 0, 0);
+  if (!vis) return false;
+  bool any_rect = false;
+  if (use_tile_windows) {
+    for (const auto& rc : tile_rects) {
+      HRGN one = ::CreateRectRgnIndirect(&rc);
+      if (one) {
+        ::CombineRgn(vis, vis, one, RGN_OR);
+        ::DeleteObject(one);
+        any_rect = true;
+      }
+    }
+  } else {
+    RECT win_rc{};
+    if (!::GetWindowRect(hwnd, &win_rc)) {
+      ::DeleteObject(vis);
+      return false;
+    }
+    for (const auto& r : g_card_rects) {
+      if (r.w <= 0 || r.h <= 0) continue;
+      const int left = win_rc.left + static_cast<int>(r.x);
+      const int top = win_rc.top + static_cast<int>(r.y);
+      const int right = win_rc.left + static_cast<int>(r.x + r.w);
+      const int bottom = win_rc.top + static_cast<int>(r.y + r.h);
+      HRGN one = ::CreateRectRgn(left, top, right, bottom);
+      if (one) {
+        ::CombineRgn(vis, vis, one, RGN_OR);
+        ::DeleteObject(one);
+        any_rect = true;
+      }
+    }
+  }
+  if (!any_rect) {
+    ::DeleteObject(vis);
+    return false;
+  }
+
+  const HWND band = FindDesktopBand();
+  bool occluded = false;
+  for (HWND w = ::GetWindow(::GetDesktopWindow(), GW_CHILD); w && w != band;
+       w = ::GetWindow(w, GW_HWNDNEXT)) {
+    if (w == hwnd) {
+      if (!use_tile_windows) break;
+      continue;
+    }
+    if (!::IsWindowVisible(w) || ::IsIconic(w)) continue;
+    // 跳过自身的 TileWindow（桌面磁贴窗口本身不遮挡彼此判定）
+    wchar_t cls[32]{};
+    if (::GetClassNameW(w, cls, 32) > 0 &&
+        wcscmp(cls, L"GlanceTileWindow") == 0) {
+      continue;
+    }
+    // Win10/11 隐身挂起窗口（UWP 休眠、虚拟桌面切换）在 Z 序上但实际不可见
+    DWORD cloaked = 0;
+    if (SUCCEEDED(::DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked,
+                                          sizeof(cloaked))) &&
+        cloaked != 0) {
+      continue;
+    }
+    const LONG_PTR ex = ::GetWindowLongPtrW(w, GWL_EXSTYLE);
+    if (ex & WS_EX_TRANSPARENT) continue;
+    if (ex & WS_EX_LAYERED) {
+      BYTE alpha = 255;
+      DWORD flags = 0;
+      if (!::GetLayeredWindowAttributes(w, nullptr, &alpha, &flags) ||
+          flags == 0 || ((flags & LWA_ALPHA) && alpha < 250)) {
+        continue;
+      }
+    }
+    RECT rc{};
+    if (FAILED(::DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &rc,
+                                       sizeof(rc)))) {
+      if (!::GetWindowRect(w, &rc)) continue;
+    }
+    if (rc.right <= rc.left || rc.bottom <= rc.top) continue;
+    HRGN wr = ::CreateRectRgnIndirect(&rc);
+    if (wr) {
+      const int res = ::CombineRgn(vis, vis, wr, RGN_DIFF);
+      ::DeleteObject(wr);
+      if (res == NULLREGION) {
+        occluded = true;
+        break;
+      }
+    }
+  }
+  ::DeleteObject(vis);
+
+  s_cache_valid = true;
+  s_last_fg = fg;
+  s_last_fg_rc = fg_rc;
+  s_last_tile_count = tile_count;
+  s_last_rects_hash = rects_hash;
+  s_last_occluded = occluded;
+  return occluded;
+}
+
 
 // Windows 的 WM_DPICHANGED_BEFOREPARENT。
 //
@@ -265,6 +423,7 @@ void HandleMethodCall(
     // 实验确认）。改用 SetWindowRgn —— 区域之外的像素在系统看来不属于本窗口，
     // 命中与消息路由都会自然落到下层。
     ApplyWindowRegion(hwnd, region);
+    g_card_rects = cards;
     HitRegion::Instance().SetRects(std::move(cards));
     result->Success();
     return;
@@ -327,12 +486,104 @@ void HandleMethodCall(
   if (call.method_name() == "setDragging") {
     const auto* flag = std::get_if<bool>(call.arguments());
     const bool on = flag && *flag;
+    g_dragging = on;
     HitRegion::Instance().SetDragging(on);
     if (on) {
       // 整窗放开，拖拽期间不再有任何 SetWindowRgn
       SetWindowRgn(hwnd, nullptr, TRUE);
     }
     // 关闭时什么都不做：Dart 会在 _endDrag 里推一次 setRegion 恢复
+    result->Success();
+    return;
+  }
+
+  // ---- 独立磁贴小窗（每张卡片一个 FlutterView）----
+  if (call.method_name() == "tileAcquire") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    if (!args) {
+      result->Error("bad_args", "expected map");
+      return;
+    }
+    auto get_str = [&](const char* k) -> std::string {
+      auto it = args->find(flutter::EncodableValue(k));
+      if (it == args->end()) return "";
+      if (const auto* s = std::get_if<std::string>(&it->second)) return *s;
+      return "";
+    };
+    auto get_i64 = [&](const char* k, int64_t def = 0) -> int64_t {
+      auto it = args->find(flutter::EncodableValue(k));
+      if (it == args->end()) return def;
+      if (const auto* v64 = std::get_if<int64_t>(&it->second)) return *v64;
+      if (const auto* v32 = std::get_if<int32_t>(&it->second)) return *v32;
+      if (const auto* d = std::get_if<double>(&it->second))
+        return static_cast<int64_t>(*d);
+      return def;
+    };
+    const std::string id = get_str("id");
+    const int64_t engine_id = get_i64("engineId");
+    const int x = static_cast<int>(get_i64("x"));
+    const int y = static_cast<int>(get_i64("y"));
+    const int w = static_cast<int>(get_i64("w", 100));
+    const int h = static_cast<int>(get_i64("h", 100));
+    const int radius = static_cast<int>(get_i64("radius", 26));
+    const int64_t vid =
+        TileWindow::Acquire(id, engine_id, x, y, w, h, radius);
+    result->Success(flutter::EncodableValue(vid));
+    return;
+  }
+
+  if (call.method_name() == "tileUpdateBounds") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    if (!args) {
+      result->Error("bad_args", "expected map");
+      return;
+    }
+    auto get_str = [&](const char* k) -> std::string {
+      auto it = args->find(flutter::EncodableValue(k));
+      if (it == args->end()) return "";
+      if (const auto* s = std::get_if<std::string>(&it->second)) return *s;
+      return "";
+    };
+    auto get_i64 = [&](const char* k, int64_t def = 0) -> int64_t {
+      auto it = args->find(flutter::EncodableValue(k));
+      if (it == args->end()) return def;
+      if (const auto* v64 = std::get_if<int64_t>(&it->second)) return *v64;
+      if (const auto* v32 = std::get_if<int32_t>(&it->second)) return *v32;
+      if (const auto* d = std::get_if<double>(&it->second))
+        return static_cast<int64_t>(*d);
+      return def;
+    };
+    TileWindow::UpdateBounds(
+        get_str("id"), static_cast<int>(get_i64("x")),
+        static_cast<int>(get_i64("y")), static_cast<int>(get_i64("w", 100)),
+        static_cast<int>(get_i64("h", 100)),
+        static_cast<int>(get_i64("radius", 26)));
+    result->Success();
+    return;
+  }
+
+  if (call.method_name() == "tileRelease") {
+    const auto* id = std::get_if<std::string>(call.arguments());
+    if (id && !id->empty()) {
+      TileWindow::Release(*id);
+    }
+    result->Success();
+    return;
+  }
+
+  if (call.method_name() == "setGuidesOverlay") {
+    const auto* flag = std::get_if<bool>(call.arguments());
+    const bool show = flag && *flag;
+    g_dragging = show;
+    if (show) {
+      g_card_rects.clear();
+      HitRegion::Instance().SetRects({});
+      HitRegion::Instance().SetDragging(false);
+      ::SetWindowRgn(hwnd, nullptr, TRUE);
+      ::ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    } else {
+      ::ShowWindow(hwnd, SW_HIDE);
+    }
     result->Success();
     return;
   }
@@ -832,6 +1083,39 @@ void HandleMethodCall(
     return;
   }
 
+  if (call.method_name() == "getDesktopLayout") {
+    const DesktopLayoutInfo info = QueryDesktopLayout();
+    flutter::EncodableList icons;
+    icons.reserve(info.icons.size());
+    for (const auto& rc : info.icons) {
+      flutter::EncodableMap item{
+          {flutter::EncodableValue("x"),
+           flutter::EncodableValue(static_cast<int32_t>(rc.x))},
+          {flutter::EncodableValue("y"),
+           flutter::EncodableValue(static_cast<int32_t>(rc.y))},
+          {flutter::EncodableValue("w"),
+           flutter::EncodableValue(static_cast<int32_t>(rc.w))},
+          {flutter::EncodableValue("h"),
+           flutter::EncodableValue(static_cast<int32_t>(rc.h))},
+      };
+      icons.push_back(flutter::EncodableValue(std::move(item)));
+    }
+    flutter::EncodableMap out{
+        {flutter::EncodableValue("gridW"),
+         flutter::EncodableValue(static_cast<int32_t>(info.grid_w))},
+        {flutter::EncodableValue("gridH"),
+         flutter::EncodableValue(static_cast<int32_t>(info.grid_h))},
+        {flutter::EncodableValue("originX"),
+         flutter::EncodableValue(static_cast<int32_t>(info.origin_x))},
+        {flutter::EncodableValue("originY"),
+         flutter::EncodableValue(static_cast<int32_t>(info.origin_y))},
+        {flutter::EncodableValue("icons"),
+         flutter::EncodableValue(std::move(icons))},
+    };
+    result->Success(flutter::EncodableValue(out));
+    return;
+  }
+
   result->NotImplemented();
 }
 
@@ -929,10 +1213,25 @@ void FlutterWindow::Log(const std::string& message) {
       "log", std::make_unique<flutter::EncodableValue>(message));
 }
 
+void FlutterWindow::NotifyWindowHidden(const std::string& key) {
+  if (!method_channel_) return;
+  method_channel_->InvokeMethod(
+      "windowHidden", std::make_unique<flutter::EncodableValue>(key));
+}
+
 void FlutterWindow::RevealTiles() {
   HWND hwnd = GetHandle();
   if (!hwnd) return;
   KillTimer(hwnd, kRevealFallbackTimer);
+  TileWindow::RevealAll();
+  // 独立磁贴窗口模式下，主全屏窗口默认保持隐藏，仅在拖拽显示辅助线时临时现身；
+  // 仅当尚无任何独立磁贴窗口（兜底回退）时才显示主窗口。
+  if (TileWindow::HasActiveWindows()) {
+    if (IsWindowVisible(hwnd)) {
+      ShowWindow(hwnd, SW_HIDE);
+    }
+    return;
+  }
   if (IsWindowVisible(hwnd)) return;
   // SW_SHOWNOACTIVATE 而不是 Show()：磁贴是桌面层的东西，冒出来的时候
   // 不该把用户正在用的窗口挤到后面去，也不该抢焦点。
@@ -1051,10 +1350,22 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
 
-  // 桌面带看门狗：磁贴必须跟桌面待在一起
+  // 桌面带看门狗：磁贴必须跟桌面待在一起，同时检测卡片是否被全屏/前景窗口完全遮挡
   if (message == WM_TIMER && wparam == kDesktopBandWatchTimer) {
-    if (KeepAboveDesktopBand(hwnd)) {
+    if (TileWindow::KeepAllAboveDesktopBand()) {
+      Log("显示桌面：磁贴窗口已抬回桌面带之上");
+    }
+    if (::IsWindowVisible(hwnd) && KeepAboveDesktopBand(hwnd)) {
       Log("显示桌面：磁贴已抬回桌面带之上");
+    }
+    const bool vis = !AreCardsOccluded(hwnd);
+    if (vis != desktop_visible_) {
+      desktop_visible_ = vis;
+      if (method_channel_) {
+        method_channel_->InvokeMethod(
+            "desktopVisibility",
+            std::make_unique<flutter::EncodableValue>(vis));
+      }
     }
     return 0;
   }
@@ -1124,16 +1435,33 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
 
-  // 系统设置变化：深浅色切换时（ImmersiveColorSet）通知 Dart。
+  // 系统设置变化：深浅色切换（ImmersiveColorSet）与更换壁纸（SPI_SETDESKWALLPAPER / Desktop）通知 Dart。
   // 注意要在交给 Flutter 之前处理，避免被消费掉。
-  if (message == WM_SETTINGCHANGE && lparam != 0) {
-    const wchar_t* setting = reinterpret_cast<const wchar_t*>(lparam);
-    if (wcscmp(setting, L"ImmersiveColorSet") == 0) {
+  if (message == WM_SETTINGCHANGE) {
+    if (wparam == SPI_SETDESKWALLPAPER) {
       if (method_channel_) {
         method_channel_->InvokeMethod(
-            "themeChanged", std::make_unique<flutter::EncodableValue>(true));
+            "wallpaperChanged", std::make_unique<flutter::EncodableValue>(true));
       }
       return 0;
+    }
+    if (lparam != 0) {
+      const wchar_t* setting = reinterpret_cast<const wchar_t*>(lparam);
+      if (wcscmp(setting, L"ImmersiveColorSet") == 0) {
+        if (method_channel_) {
+          method_channel_->InvokeMethod(
+              "themeChanged", std::make_unique<flutter::EncodableValue>(true));
+        }
+        return 0;
+      }
+      if (wcscmp(setting, L"Desktop") == 0) {
+        if (method_channel_) {
+          method_channel_->InvokeMethod(
+              "wallpaperChanged",
+              std::make_unique<flutter::EncodableValue>(true));
+        }
+        return 0;
+      }
     }
   }
 

@@ -40,6 +40,9 @@ class FlutterWindow : public Win32Window {
   // native 也走这条。
   void Log(const std::string& message);
 
+  // 通知 Dart 某个次级窗口已在原生侧隐藏（例如 Alt+F4 / 任务栏关闭）。
+  void NotifyWindowHidden(const std::string& key);
+
  protected:
   // Win32Window:
   bool OnCreate() override;
@@ -71,6 +74,9 @@ class FlutterWindow : public Win32Window {
   // Dart 推送命中区矩形的通道。
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       method_channel_;
+
+  // 当前是否有任意磁贴部分露出在桌面（未被前台不透明窗口 100% 遮挡）。
+  bool desktop_visible_ = true;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

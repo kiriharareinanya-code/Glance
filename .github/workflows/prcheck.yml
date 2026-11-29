@@ -129,6 +129,9 @@ jobs:
       - name: Check contracts
         run: python tool/check_contracts.py
 
+      - name: Check version display
+        run: python tool/check_version_display.py
+
       # gen / live 两类测试默认 skip（生成素材图 + 联网端到端），见 README。
       - name: Test
         run: flutter test --no-pub

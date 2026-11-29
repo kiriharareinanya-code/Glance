@@ -24,6 +24,7 @@ import 'package:vectra/core/grid.dart';
 import 'package:vectra/model/card.dart';
 import 'package:vectra/model/settings.dart';
 import 'package:vectra/store/store.dart';
+import 'package:vectra/ui/card_view.dart';
 import 'package:vectra/ui/surface.dart';
 
 /// 每个插件正文被 build 了几次。重建范围就是这里的计数。
@@ -36,10 +37,13 @@ class _BuildTally {
 }
 
 class _Env {
-  _Env(this.state, this.tally);
+  _Env(this.state, this.store, this.tally);
 
   final AppState state;
+  final Store store;
   final _BuildTally tally;
+  final List<Size> bodySizes = <Size>[];
+  String bodyLabel = 'initial';
 
   PxSize get cardSize =>
       sizeToPx('2x2', state.settings.gridCell, state.settings.gridGap);
@@ -50,12 +54,24 @@ class _Env {
   }
 }
 
+Widget _surface(_Env env) => MaterialApp(
+  home: DesktopSurface(
+    state: env.state,
+    store: env.store,
+    buildPluginBody: (card, size) {
+      env.tally.counts[card.id] = (env.tally.counts[card.id] ?? 0) + 1;
+      env.bodySizes.add(size);
+      return Text('${env.bodyLabel}:${card.id}:${size.width}x${size.height}');
+    },
+  ),
+);
+
 Future<_Env> _pumpSurface(WidgetTester tester, {int cardCount = 3}) async {
   TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
       .setMockMethodCallHandler(
-    const MethodChannel('vectra/native'),
-    (call) async => null,
-  );
+        const MethodChannel('vectra/native'),
+        (call) async => null,
+      );
   addTearDown(() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(const MethodChannel('vectra/native'), null);
@@ -86,21 +102,12 @@ Future<_Env> _pumpSurface(WidgetTester tester, {int cardCount = 3}) async {
         ),
     ],
   );
-  final tally = _BuildTally();
+  final env = _Env(state, store, _BuildTally());
 
-  await tester.pumpWidget(MaterialApp(
-    home: DesktopSurface(
-      state: state,
-      store: store,
-      buildPluginBody: (card, size) => Builder(builder: (context) {
-        tally.counts[card.id] = (tally.counts[card.id] ?? 0) + 1;
-        return const SizedBox.shrink();
-      }),
-    ),
-  ));
+  await tester.pumpWidget(_surface(env));
   await tester.pump();
 
-  return _Env(state, tally);
+  return env;
 }
 
 /// 拖一次，并返回**移动阶段**各张卡的重建次数。
@@ -108,9 +115,13 @@ Future<_Env> _pumpSurface(WidgetTester tester, {int cardCount = 3}) async {
 /// 按下和松手各有一次全量重建（按下要抬 z、松手要把位移动画恢复回去），
 /// 那两次是一次性的开销，不是我们要盯的东西——真正要盯的是"每来一个
 /// pointer move 重建了几棵树"。所以计数窗口只框住中间那段。
-Future<Map<String, int>> _dragAndCount(_Env env, WidgetTester tester,
-    Offset from, Offset to,
-    {int steps = 8}) async {
+Future<Map<String, int>> _dragAndCount(
+  _Env env,
+  WidgetTester tester,
+  Offset from,
+  Offset to, {
+  int steps = 8,
+}) async {
   final g = await tester.startGesture(from, kind: PointerDeviceKind.mouse);
   await tester.pump(); // pointer down：命中 → 抬 z → 进入拖拽
   env.tally.clear(); // 计数窗口从"开始移动"算起
@@ -127,38 +138,136 @@ Future<Map<String, int>> _dragAndCount(_Env env, WidgetTester tester,
   return during;
 }
 
+Finder _tilePosition(WidgetTester tester, String id) => find.ancestor(
+  of: find.descendant(
+    of: find.byKey(ValueKey<String>(id)),
+    matching: find.byType(CardView),
+  ),
+  matching: find.byType(AnimatedPositioned),
+);
+
 void main() {
-  testWidgets('拖一张卡：移动过程中只有被拖的那张重建', (tester) async {
+  testWidgets('拖一张卡：移动过程中插件正文不额外构建且位置跟随', (tester) async {
     final env = await _pumpSurface(tester, cardCount: 3);
 
     // 往下拖：c0 下方是空的，不会被防重叠挡住
     final from = env.centerOf(0);
-    final during =
-        await _dragAndCount(env, tester, from, from + const Offset(0, 160));
+    final during = await _dragAndCount(
+      env,
+      tester,
+      from,
+      from + const Offset(0, 160),
+    );
 
-    expect(during['c0'] ?? 0, greaterThan(0),
-        reason: '被拖的卡片必须跟着指针重建（壁纸切片取的源矩形随位置变）');
-    expect(during['c1'] ?? 0, 0, reason: '没动的卡片不该被重建');
-    expect(during['c2'] ?? 0, 0, reason: '没动的卡片不该被重建');
+    expect(
+      during.values.fold<int>(0, (sum, n) => sum + n),
+      0,
+      reason: '位置更新只构建 AnimatedPositioned，不应重建任何插件正文',
+    );
+    final position = tester.widget<AnimatedPositioned>(
+      _tilePosition(tester, 'c0'),
+    );
+    expect(position.left, env.state.cards[0].x);
+    expect(position.top, env.state.cards[0].y);
   });
 
-  testWidgets('移动阶段的重建次数只跟帧数走，不跟卡片数放大',
-      (tester) async {
+  testWidgets('移动阶段所有插件正文都不构建，卡片数量不影响重建次数', (tester) async {
     final env = await _pumpSurface(tester, cardCount: 5);
 
     final from = env.centerOf(0);
-    final during = await _dragAndCount(env, tester, from,
-        from + const Offset(0, 200),
-        steps: 10);
+    final during = await _dragAndCount(
+      env,
+      tester,
+      from,
+      from + const Offset(0, 200),
+      steps: 10,
+    );
 
-    final dragged = during['c0'] ?? 0;
-    expect(dragged, greaterThan(0));
-    // 改造前这里会是 50 上下（10 帧 × 5 张卡）。
-    expect(dragged, lessThan(30), reason: '重建范围应与卡片总数无关，实得 $dragged');
+    final bodyBuilds = during.values.fold<int>(
+      0,
+      (sum, builds) => sum + builds,
+    );
+    expect(bodyBuilds, 0, reason: '10 帧位置更新期间所有卡片的插件正文都应保持不变');
+  });
 
-    final others = <String>['c1', 'c2', 'c3', 'c4']
-        .fold<int>(0, (a, id) => a + (during[id] ?? 0));
-    expect(others, 0, reason: '其余卡片的重建次数合计必须为 0，实得 $others');
+  testWidgets('尺寸、设置和编辑变化仍更新卡片正文', (tester) async {
+    final env = await _pumpSurface(tester, cardCount: 1);
+    final card = env.state.cards.single;
+
+    env.tally.clear();
+    card.size = '3x2';
+    await tester.pumpWidget(_surface(env));
+    await tester.pump();
+
+    expect(env.tally.of(card.id), greaterThan(0), reason: '卡片尺寸变化需更新正文');
+    var expectedSize = card.pxSize(
+      env.state.settings.gridCell,
+      env.state.settings.gridGap,
+    );
+    expect(
+      env.bodySizes.last,
+      Size(
+        expectedSize.w - CardView.contentPadding.horizontal,
+        expectedSize.h - CardView.contentPadding.vertical,
+      ),
+    );
+
+    env.tally.clear();
+    env.state.settings.gridCell += 8;
+    await tester.pumpWidget(_surface(env));
+    await tester.pump();
+
+    expect(env.tally.of(card.id), greaterThan(0), reason: '网格设置变化需更新正文');
+    expectedSize = card.pxSize(
+      env.state.settings.gridCell,
+      env.state.settings.gridGap,
+    );
+    expect(
+      env.bodySizes.last,
+      Size(
+        expectedSize.w - CardView.contentPadding.horizontal,
+        expectedSize.h - CardView.contentPadding.vertical,
+      ),
+    );
+
+    env.state.settings.animations = false;
+    await tester.pumpWidget(_surface(env));
+    await tester.pump();
+    expect(
+      tester
+          .widget<AnimatedPositioned>(_tilePosition(tester, card.id))
+          .duration,
+      Duration.zero,
+    );
+    expect(
+      tester
+          .widget<AnimatedSize>(
+            find.ancestor(
+              of: find.descendant(
+                of: find.byKey(ValueKey<String>(card.id)),
+                matching: find.byType(CardView),
+              ),
+              matching: find.byType(AnimatedSize),
+            ),
+          )
+          .duration,
+      Duration.zero,
+    );
+
+    env.tally.clear();
+    final touch = await tester.startGesture(
+      env.centerOf(0),
+      kind: PointerDeviceKind.touch,
+    );
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+
+    expect(env.tally.of(card.id), greaterThan(0), reason: '编辑状态变化需更新正文');
+    expect(tester.widget<CardView>(find.byType(CardView)).editing, isTrue);
+
+    await touch.up();
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('落点写进了卡片数据', (tester) async {
@@ -172,20 +281,28 @@ void main() {
     expect(Offset(c0.x, c0.y), isNot(before), reason: '落点必须写进数据');
   });
 
-  testWidgets('第二轮拖拽拿的是新一轮的矩形，不吃上一场的缓存',
-      (tester) async {
+  testWidgets('第二轮拖拽拿的是新一轮的矩形，不吃上一场的缓存', (tester) async {
     final env = await _pumpSurface(tester, cardCount: 2);
 
     // 第一场：把 c0 拖到下方
     var from = env.centerOf(0);
     await _dragAndCount(env, tester, from, from + const Offset(0, 150));
-    // 第二场：拖 c1
+    // 第二场：拖 c1。位置应能继续更新，但正文不应因位置变化重建。
     from = env.centerOf(1);
-    final during =
-        await _dragAndCount(env, tester, from, from + const Offset(0, 150));
+    final before = Offset(env.state.cards[1].x, env.state.cards[1].y);
+    final during = await _dragAndCount(
+      env,
+      tester,
+      from,
+      from + const Offset(0, 150),
+    );
 
-    expect(during['c1'] ?? 0, greaterThan(0), reason: '第二轮要能拖动');
-    expect(during['c0'] ?? 0, 0,
-        reason: 'c0 静止了，第二场拖拽不该再重建它（矩形缓存串味会在这里露馅）');
+    expect(
+      Offset(env.state.cards[1].x, env.state.cards[1].y),
+      isNot(before),
+      reason: '第二轮应使用更新后的卡片矩形并能正常拖动',
+    );
+    expect(during['c1'] ?? 0, 0, reason: '位置变化不应重建被拖卡片正文');
+    expect(during['c0'] ?? 0, 0, reason: 'c0 静止了，第二场拖拽不该重建它（矩形缓存串味会在这里露馅）');
   });
 }

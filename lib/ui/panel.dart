@@ -1,21 +1,12 @@
-/// 控制面板：组件库 / 已放置 / 外观 / 单个组件的设置。
+/// 控制面板：组件库 / 已放置 / 外观 / 其他 / 关于。
 ///
-/// 它活在任务栏里那个独立窗口中（见 panel_app.dart / panel_window.h），但和
-/// 桌面磁贴共用同一个引擎、同一个 isolate —— 所以下面这些设置项仍然是就地改
-/// AppState 里的对象，不需要任何跨进程同步。
-///
-/// 窗口是无边框自绘的：顶部一条自绘标题栏（拖动/最小化/最大化/关闭走 native），
-/// 下面是图标化标签页。控件全部用 fluent_ui（Windows 11 风格），
-/// 分组卡片统一用主色强调。
-///
-/// embedded=true 是旧的内嵌形态（遮罩 + 居中盒子），保留只是为了别把那条
-/// 代码路径悄悄弄坏，正常运行时走不到。
+/// 采用 Material Design 3 Expressive（MD3E）设计风格：色调表面层级、
+/// 全胶囊导航指示器与按钮、分段大圆角设置组、全屏居中限宽并保持滚动条贴边。
 library;
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:fluent_ui/fluent_ui.dart';
@@ -27,102 +18,21 @@ import '../core/app_version.dart' show appVersion;
 import '../core/logger.dart';
 import '../core/paths.dart';
 import '../core/theme.dart';
-import 'card_view.dart';
-import '../widgets/kit.dart' show iconDataFor;
-import '../widgets/spec.dart';
 import '../model/card.dart';
 import '../model/settings.dart';
 import '../native/native_bridge.dart';
 import '../store/store.dart';
-import 'panel_app.dart' show panelThemeRevision;
-import 'window_chrome.dart';
+import '../widgets/kit.dart' show iconDataFor;
+import '../widgets/spec.dart';
+import 'card_view.dart';
+import 'monet.dart';
+import 'panel_app.dart' show panelOobeRequest, panelThemeRevision;
 import 'panel_preview.dart';
+import 'panel_theme.dart';
 import 'wallpaper.dart';
+import 'window_chrome.dart';
 
-/// 全局统一的主色与材质，跟磁贴/侧边栏同一套语言
-/// （主题蓝放 _PanelColors.accent 里按深浅色翻转）
-/// 面板统一圆角：Win11 设置的设置卡片是 8px，跟着走
-const double _kRadius = 8;
-
-/// 面板自身的一套颜色，按深浅色翻转。
-///
-/// 深色：深底 + 白字；浅色：浅底 + 近黑字。做法和卡片 _foreground 一致，
-/// 生效明暗由 effectiveBrightness 决定（auto 跟随系统、显式主题强制覆盖）。
-/// 面板以前只有深色一套，颜色全是写死的白色系 alpha —— 直接搬过来。
-class _PanelColors {
-  const _PanelColors(this.light);
-
-  /// 生效的明暗（true = 浅色）
-  final bool light;
-
-  /// 窗口底色
-  Color get bg => light ? Color(0xFFF3F3F6) : Color(0xFF171B1B);
-
-  /// 主文字
-  Color get ink => light ? Color(0xFF16181C) : Color(0xFFFFFFFF);
-
-  Color get ink70 =>
-      light ? Color(0xB316181C) : Color(0xB3FFFFFF);
-  Color get ink60 =>
-      light ? Color(0x9916181C) : Color(0x99FFFFFF);
-  Color get ink54 =>
-      light ? Color(0x8A16181C) : Color(0x8AFFFFFF);
-  Color get ink38 =>
-      light ? Color(0x6116181C) : Color(0x61FFFFFF);
-  Color get ink30 =>
-      light ? Color(0x4D16181C) : Color(0x4DFFFFFF);
-  Color get ink24 =>
-      light ? Color(0x3D16181C) : Color(0x3DFFFFFF);
-
-  /// 卡片底/边框：Win11 设置风格的**实色**卡片（浅色纯白 / 深色比底色亮一档）
-  Color get card => light ? Color(0xFFFFFFFF) : Color(0xFF23292B);
-  Color get cardBorder =>
-      light ? Color(0x14000000) : Color(0x1FFFFFFF);
-
-  /// 侧边栏导航项的悬停 / 选中底（Win11 那种浅灰胶囊）
-  Color get navHover =>
-      light ? Color(0x0A000000) : Color(0x0AFFFFFF);
-  Color get navSelected =>
-      light ? Color(0x14181C1C) : Color(0x1FFFFFFF);
-
-  /// 未选中 chip / 分隔线的底（白 8% ↔ 黑 8%）
-  Color get chipBg =>
-      light ? Color(0x14000000) : Color(0x14FFFFFF);
-
-  /// 图标圆底（白 6% ↔ 黑 6%）
-  Color get iconTile =>
-      light ? Color(0x0F000000) : Color(0x0FFFFFFF);
-
-  /// 主题蓝：深色用亮蓝、浅色用深蓝，保证同样的对比度。
-  /// 主色（选中态底色/描边/文字高亮），深浅色下观感一致但深浅相反。
-  Color get accent => light ? Color(0xFF1565C0) : Color(0xFF7CC7FF);
-  Color get accentSoft => light ? Color(0xFF1E6FC4) : Color(0xFF9BD9FF);
-
-  /// 选中态的底（accent 的 20%）
-  Color get accentBg =>
-      light ? Color(0x331565C0) : Color(0x334FC7FF);
-
-  /// 选中态的描边（accent 的 33%）
-  Color get accentBorder =>
-      light ? Color(0x551565C0) : Color(0x557CC7FF);
-
-  /// 分组小标题图标/标题用的 accent 变体
-  Color get accentIcon =>
-      light ? Color(0xAA1565C0) : Color(0xAA7CC7FF);
-
-  /// 第三方徽章的底
-  Color get badgeBg =>
-      light ? Color(0x331565C0) : Color(0x334FC3F7);
-
-  /// 错误文字：更新失败之类。深浅色下都保证和背景拉开。
-  Color get danger => light ? Color(0xFFC62828) : Color(0xFFFF8A80);
-}
-
-/// 搜索框的关键词容器。
-///
-/// 就是个 [ValueNotifier]，多出来的只有 [ping]：搜索结果浮层的显隐除了关键词
-/// 还看焦点（[_ControlPanelState._onSearchFocusChanged]），而焦点变化不属于
-/// "值变了"，只能显式喊一嗓子让订阅者重画一次。
+/// 搜索框的关键词容器：焦点变化时也通过 [ping] 驱动结果浮层显隐。
 class _SearchQuery extends ValueNotifier<String> {
   _SearchQuery(super.value);
 
@@ -144,28 +54,15 @@ class ControlPanel extends StatefulWidget {
     this.embedded = true,
   });
 
-  /// true = 画在磁贴那个全屏窗口里（旧行为：遮罩 + 居中的固定尺寸盒子）
-  /// false = 独立窗口，窗口边框由系统负责，这里只管铺满客户区
   final bool embedded;
-
   final AppState state;
   final Store store;
   final VoidCallback onClose;
-
-  /// 任何改动后通知外层重建并推送新的命中区
   final VoidCallback onChanged;
   final void Function(BuiltinSpec plugin) onAdd;
   final void Function(WidgetCard card) onRemove;
-
-  /// 这种组件还能不能再加（每块屏最多一个）。
-  /// 需要显示器信息，只有磁贴那边算得了，所以由外面传进来；
-  /// 不传时一律放行（内嵌形态和测试里用）。
   final bool Function(String pluginId)? canAdd;
-
-  /// 从卡片右键进来时，直接定位到该卡片的设置
   final String? focusCardId;
-
-  /// 指定打开时停在哪一页（托盘/卡片右键的跳转用）
   final int? initialTab;
 
   @override
@@ -174,63 +71,76 @@ class ControlPanel extends StatefulWidget {
 
 class _ControlPanelState extends State<ControlPanel> {
   late int _tab = widget.initialTab ?? (widget.focusCardId != null ? 1 : 0);
+  late int _prevTab = _tab;
 
-  /// 顶部搜索框：内容与焦点
+  void _selectTab(int index) {
+    if (_tab == index) return;
+    setState(() {
+      _prevTab = _tab;
+      _tab = index;
+    });
+  }
+
   final TextEditingController _searchCtrl = TextEditingController();
-
-  /// 每页一个滚动控制器。中键自动滚动要推位置（见 [_onAutoScrollMove]），
-  /// 必须自己持有；按 tab 缓存，换页回来还在原来的位置。
+  final FocusNode _searchFocus = FocusNode();
+  final _SearchQuery _query = _SearchQuery('');
   final Map<int, ScrollController> _pageScroll = {};
 
-  /// 中键自动滚动状态（Windows 资源管理器/浏览器里那个行为）。
   bool _autoScrolling = false;
   Offset? _autoScrollOrigin;
   double _autoScrollBase = 0;
-  final FocusNode _searchFocus = FocusNode();
 
-  /// 搜索关键词。用 [_SearchQuery] 承载：整个面板里读它的只有
-  /// [_searchResultsPanel] 那一块浮层，页面本体一处都不读。所以输入时
-  /// 完全没必要 setState——让浮层自己订阅就够了，敲一个字不必重建整页。
-  final _SearchQuery _query = _SearchQuery('');
-
-  /// 搜索框失焦/得焦也要让结果浮层重画：[_searchResultsPanel] 里那句
-  /// `!_searchFocus.hasFocus` 决定了浮层显隐，而焦点变化本身不会让面板
-  /// 走 setState。以前能藏住是因为点结果那条路径顺手做了 setState，
-  /// 现在那条路径不 setState 了（只改 [_tab]），所以把焦点事件也 ping 到同一个
-  /// notifier 上，浮层的显隐才有唯一的驱动源。
-  void _onSearchFocusChanged() {
-    if (mounted) _query.ping();
-  }
-
-  /// 关于页的版本信息；异步加载，未就绪时显示"获取中…"
   PackageInfo? _pkgInfo;
-
-  /// 自定义卡片颜色取色器的草稿值；为 null 表示目前没有打开对话框
   Color? _pickedColor;
-
-  /// 开机自启当前状态；null 表示还在问 native
   bool? _autoStart;
-
-  /// 「其他」页底部的一行操作结果反馈（导出到哪了 / 导入失败原因）
   String? _backupHint;
   bool _backupFailed = false;
-
-  /// 上一次已确认的生效亮度；用户手动切换主题/翻转系统深浅色时更新。
-  /// 与 panelThemeRevision 配合：只在亮度真的变了才 bump，避免 Slider 拖动
-  /// 也去重建整棵 FluentApp。
   Brightness? _lastBrightness;
+
+  /// 已放置页面展开状态的卡片 id 集合。
+  late final Set<String> _expandedCards = _initialExpandedCards();
+
+  Map<String, Object?> _settingsSnapshot = const {};
+  Timer? _commitTimer;
+
+  final Map<String, bool> _bgFiles = {};
+  final Set<String> _bgStatsInFlight = <String>{};
+
+  static const double _sideMin = 196;
+  static const double _sideMax = 340;
+  static const double _sideHandleHit = 7;
+
+  late final ValueNotifier<double> _sideW =
+      ValueNotifier<double>(_s.sidebarWidth.clamp(_sideMin, _sideMax));
+
+  double? _sideDragStartX;
+  double _sideDragStartW = 0;
 
   AppSettings get _s => widget.state.settings;
 
-  /// 面板配色：随生效明暗翻转（auto 跟系统，显式主题强制覆盖）
-  _PanelColors get _c =>
-      _PanelColors(effectiveBrightness(_s) == Brightness.light);
+  PanelColors get _c => PanelColors.resolve(
+        light: effectiveBrightness(_s) == Brightness.light,
+        schemeId: _s.panelScheme,
+        wallpaperSeed:
+            Wallpaper.dominantSeed.value ?? Wallpaper.dominantColor.value,
+      );
+
+  Set<String> _initialExpandedCards() {
+    final cards = widget.state.cards;
+    if (cards.isEmpty) return <String>{};
+    if (widget.focusCardId != null) {
+      return {widget.focusCardId!};
+    }
+    if (cards.length <= 2) {
+      return {for (final c in cards) c.id};
+    }
+    return {cards.first.id};
+  }
 
   @override
   void initState() {
     super.initState();
     _lastBrightness = effectiveBrightness(_s);
-    // 先拍一张基线，否则第一次改动会把所有设置项都算成"变了"
     _settingsSnapshot = widget.state.settings.toJson();
     _searchFocus.addListener(_onSearchFocusChanged);
     _primeBgFileCache();
@@ -243,22 +153,10 @@ class _ControlPanelState extends State<ControlPanel> {
     });
   }
 
-  /// 面板里改了任何设置。
-  ///
-  /// 界面自己立刻更新，但通知外层的那一下必须去抖：外层的 onChanged 会让
-  /// _revision 自增，从而**把所有卡片的内容全部销毁重建**，
-  /// 还会重新截屏 + 高斯模糊算壁纸。而 Slider 的 onChanged 是拖动期间每帧
-  /// 都触发的——拖一下滑块就是每秒几十次全量重建，界面直接卡死。
-  ///
-  /// store.save 本身已经有 300ms 去抖，所以这里只需要拦住 onChanged。
-  /// 上一次记过日志的设置快照，用来算出"这次到底改了哪一项"
-  Map<String, Object?> _settingsSnapshot = const {};
+  void _onSearchFocusChanged() {
+    if (mounted) _query.ping();
+  }
 
-  /// 把设置改动记成"键: 旧值 -> 新值"。
-  ///
-  /// 用快照对比而不是在每个控件的回调里各写一行：设置项有几十个，靠人肉埋点
-  /// 迟早漏，而且插件市场以后还会带进来新的。这里一次对比全覆盖，
-  /// 以后加设置项也不用管日志。
   void _logSettingsDiff() {
     final now = widget.state.settings.toJson();
     if (_settingsSnapshot.isEmpty) {
@@ -277,28 +175,13 @@ class _ControlPanelState extends State<ControlPanel> {
     setState(() {});
   }
 
-  /// 拖动期间用的"轻量提交"：记账、存盘、通知外层的去抖全都照 [_commit] 来，
-  /// 唯独**不** setState。
-  ///
-  /// [_commit] 里那个 setState 会重建整页。Slider 的 onChanged 是拖动期间
-  /// 每帧都来的（每秒几十次），让整页跟着每帧重排是不能忍的——外观页四百多个
-  /// 控件、已放置页每张卡片一整套 fluent 控件，全是白做。所以拖动期间只走
-  /// 这里；[_DragSlider] 在松手时再补一次 [_commit]，把整页对齐到最终值
-  /// （"染色到 0 会怎样"那种挂在别的控件上的提示就是靠这一下更新的）。
-  ///
-  /// [_logSettingsDiff] 和 260ms 去抖**刻意**保持每帧都跑：前者是排查设置类
-  /// 问题唯一的线索（拖到一半卡了也要能看出改了什么），后者是为了不让外层的
-  /// onChanged 在拖动期间把插件运行时全销毁重建。
   void _commitLive() {
     _logSettingsDiff();
     widget.store.save(widget.state);
-    // 立刻检查生效亮度：手动切换主题时希望面板外壳（背景 / fluent 控件的
-    // 主题色）跟着变，不必等 260ms 去抖。
     _maybeBumpThemeRevision();
     _commitTimer?.cancel();
     _commitTimer = Timer(const Duration(milliseconds: 260), () {
       _commitTimer = null;
-      // 去抖后再兜一次：系统深浅色切换不会走 setState，可能正好在这期间翻转
       _maybeBumpThemeRevision();
       if (mounted) widget.onChanged();
     });
@@ -312,11 +195,20 @@ class _ControlPanelState extends State<ControlPanel> {
     }
   }
 
-  Timer? _commitTimer;
+  @override
+  void didUpdateWidget(covariant ControlPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncSideWidthFromSettings();
+    if (widget.focusCardId != null &&
+        widget.focusCardId != oldWidget.focusCardId) {
+      _expandedCards
+        ..clear()
+        ..add(widget.focusCardId!);
+    }
+  }
 
   @override
   void dispose() {
-    // 面板关掉时还欠着一次通知，补上——否则最后那次改动要等下次才生效
     if (_commitTimer?.isActive ?? false) {
       _commitTimer!.cancel();
       widget.onChanged();
@@ -331,110 +223,8 @@ class _ControlPanelState extends State<ControlPanel> {
     super.dispose();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    // Win11 设置布局：无边框自绘标题栏（最顶，中间有"查找设置"）+
-    // 左侧栏 + 右侧内容。内容按选中项构建，不会同时建多页。
-    final body = Column(
-      children: [
-        // 无边框窗口的自绘标题栏；内嵌模式没有独立窗口，不需要
-        if (!widget.embedded) _titleBar(),
-        Expanded(child: _navigation()),
-      ],
-    );
+  // ---------------- 背景图异步缓存 ----------------
 
-    // 搜索结果浮层挂在 body 上层的 Stack 里，从标题栏正下方弹出。
-    // 放在 Column 外面（Positioned），弹出时不把内容往下顶。
-    //
-    // 最底下垫的是亚克力层（见 [_acrylicBackdrop]）：设置窗口的背景不再是
-    // panel_app 给的那块实色，而是模糊桌面 + 主题 tint，Windows 设置那种质感。
-    final layered = Stack(
-      fit: StackFit.expand,
-      children: [
-        if (!widget.embedded) _acrylicBackdrop(),
-        body,
-        ...[
-          if (!widget.embedded) _searchResultsPanel(),
-        ],
-      ],
-    );
-
-    // 独立窗口：铺满客户区，底色由 panel_app 负责。
-    // 四周叠一圈缩放手柄——这窗口没有系统缩放边框（见 panel_window.cpp）。
-    if (!widget.embedded) {
-      // fit 用 expand：Stack 的子节点全是 Positioned 时，它自己会塌缩到约束
-      // 允许的最小尺寸，手柄就跟着缩没了（surface.dart 里踩过同样的坑）
-      return Stack(fit: StackFit.expand, children: [
-        layered,
-        ...resizeHandles(NativeWindow.panel),
-        // 描边。窗口是无边框的，浅色主题下面板底色和浅色桌面/浅色应用背景
-        // 挨在一起时几乎分不出边界，一圈淡黑色才能把窗口"框"出来。
-        //
-        // 圆角半径要和 native 那边对齐：panel_window.cpp 的 kCornerRadiusLogical
-        // 是 12，窗口本身就被裁成这个圆角，画大画小都会露馅。
-        //
-        // 必须 IgnorePointer：它铺满整个窗口且盖在最上层，不挡住指针的话
-        // 缩放手柄和界面全都点不到了。
-        const Positioned.fill(
-          child: IgnorePointer(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.all(Radius.circular(12)),
-                border: Border.fromBorderSide(
-                  BorderSide(color: Color(0x38000000)),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ]);
-    }
-
-    // 内嵌模式（保留是为了别把这条路径悄悄弄坏）：遮罩 + 居中盒子
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: GestureDetector(
-            onTap: widget.onClose,
-            child: Container(color: Color(0x99000000)),
-          ),
-        ),
-        Center(
-          child: Container(
-            width: 720,
-            height: 560,
-            decoration: BoxDecoration(
-              color: Color(0xFF1E1E22),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: _c.cardBorder),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: body,
-          ),
-        ),
-      ],
-    );
-  }
-
-  // ---------------- 卡片背景图是否落盘（build 里绝不做同步 I/O） ----------------
-
-  /// 背景图文件名 -> 文件当前是不是真的在磁盘上。
-  ///
-  /// [_bgPicker] 以前在 build 里对每张卡片直接 `file.existsSync()`。已放置页
-  /// 每张卡片一次 stat，而 [_commit] 每改一次设置就重建整页，拖任何一个滑块
-  /// （每秒几十次）就是每秒几十次**阻塞**文件系统调用——主 isolate 被钉死，
-  /// 窗口直接卡住。
-  ///
-  /// 这张图只有本 widget 的两个按钮会创建/删除，但光靠那两个按钮还不够：
-  /// 卡片可以从备份里恢复出来（[_importBackup] 直接换掉整个 cards 列表），
-  /// 那时没人告诉过缓存。所以查不到的条目交给 [_bgFileReady] 异步 stat 一次，
-  /// 而不是默认猜"没有"——猜错的话缩略图会一直空着。
-  final Map<String, bool> _bgFiles = {};
-
-  /// 打开面板时先把已有卡片的背景图一次性问清楚。
-  ///
-  /// 只在开面板这一次做同步 stat：这样恢复出来的卡片第一帧就能显示缩略图，
-  /// 不用等异步那一来一回（一帧的闪一下也是闪一下）。
   void _primeBgFileCache() {
     final dir = p.join(widget.store.dir, 'bg');
     for (final card in widget.state.cards) {
@@ -444,13 +234,9 @@ class _ControlPanelState extends State<ControlPanel> {
     }
   }
 
-  /// 这个背景图在不在？缓存里没有就异步 stat 一次，本帧先按"不在"渲染
-  /// （和 existsSync() 返回 false 时的界面一模一样），回来后再刷新。
   bool _bgFileReady(String name) {
     final cached = _bgFiles[name];
     if (cached != null) return cached;
-    // 别重复发起：build 在 stat 回来之前可能被调好几次（拖滑块、导入备份…），
-    // 每次都补一发 stat 只是白白往线程池里塞活。
     if (!_bgStatsInFlight.add(name)) return false;
     File(p.join(widget.store.dir, 'bg', name)).exists().then((ok) {
       _bgStatsInFlight.remove(name);
@@ -461,27 +247,82 @@ class _ControlPanelState extends State<ControlPanel> {
     return false;
   }
 
-  /// 已经发起、还没回来的 stat（见 [_bgFileReady]）
-  final Set<String> _bgStatsInFlight = <String>{};
+  // ---------------- 窗口框架与导航 ----------------
 
-  // ---------------- Win11 设置风格的导航壳 ----------------
-
-  /// 导航元数据（图标 + 标题）。**顺序即索引**：其他 3、关于 4——
-  /// 托盘的 openPanel(tab:) 按这个下标写死，别动。
+  /// 导航元数据（索引顺序与外部跳转契约一致，不可重排）。
   static const List<(int, IconData, String)> _navItems = [
     (0, Icons.widgets_outlined, '组件库'),
-    (1, Icons.grid_view_outlined, '已放置'),
+    (1, Icons.dashboard_customize_outlined, '已放置'),
     (2, Icons.palette_outlined, '外观'),
     (3, Icons.tune_outlined, '其他'),
   ];
 
+  @override
+  Widget build(BuildContext context) {
+    final body = Column(
+      children: [
+        if (!widget.embedded) _titleBar(),
+        Expanded(child: _navigation()),
+      ],
+    );
+
+    final layered = Stack(
+      fit: StackFit.expand,
+      children: [
+        if (!widget.embedded) ColoredBox(color: _c.canvasBg),
+        body,
+        if (!widget.embedded) _searchResultsPanel(),
+      ],
+    );
+
+    if (!widget.embedded) {
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          layered,
+          ...resizeHandles(NativeWindow.panel),
+          Positioned.fill(
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: const BorderRadius.all(Radius.circular(12)),
+                  border: Border.fromBorderSide(
+                    BorderSide(color: _c.outlineVariant),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: GestureDetector(
+            onTap: widget.onClose,
+            child: const ColoredBox(color: Color(0x99000000)),
+          ),
+        ),
+        Center(
+          child: Container(
+            width: 820,
+            height: 600,
+            decoration: BoxDecoration(
+              color: _c.canvasBg.withValues(alpha: 1.0),
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: _c.outlineVariant),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: body,
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _navigation() {
-    // Win11 设置布局：左侧侧栏（品牌卡 + 导航列表 + 底部固定项），中间一条
-    // 分隔线（兼拖拽手柄），右侧内容区只建当前选中页。
-    //
-    // 侧栏宽度以前写死 256，反馈里"侧边栏拖不动"就是它——那条 1px 分隔线
-    // 只是个装饰 Container，没有任何指针处理，拖上去自然毫无反应。现在把
-    // 分隔线换成有热区的拖拽手柄（见 [_sidebarResizer]），宽度交给 [_sideW]。
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -492,33 +333,7 @@ class _ControlPanelState extends State<ControlPanel> {
     );
   }
 
-  // ---------------- 侧栏拖拽调宽 ----------------
-
-  /// 侧栏宽度的上下限（逻辑像素）。
-  ///
-  /// 下限 180：再窄的话「外观」「已放置」这些两字标签加上缩进就贴边了。
-  /// 上限 420：接近内容区一半，再宽就把设置项挤成细条，不如直接不拖。
-  static const double _sideMin = 180;
-  static const double _sideMax = 420;
-
-  /// 手柄自身的可点宽度。视觉上仍然是 1px 发丝线，但热区给到 7px——
-  /// 1px 的线用鼠标去精确瞄准是折磨，[MouseRegion] 的 cursor 会提示这里能拖。
-  static const double _sideHandleHit = 7;
-
-  /// 侧栏当前宽度。拖动期间直接改它，落手时写进设置持久化。
-  ///
-  /// 用 [ValueNotifier] 承载而不是裸字段 + setState：宽度**只有** [_sidebar]
-  /// 里那个 SizedBox 读它，而拖手柄是按指针频率触发的，走 setState 等于
-  /// 每动一下鼠标就把整个当前页（外观页四百多个控件）重建一遍。现在把宽度
-  /// 单独做成一个可监听的值，只有侧栏那一小块跟着重排。
-  late final ValueNotifier<double> _sideW =
-      ValueNotifier<double>(_s.sidebarWidth.clamp(_sideMin, _sideMax));
-
-  /// 拖动会话的起点：按下时的指针 x 与当时的侧栏宽度。
-  /// 用「起点 + 位移」而不是「指针 - 窗口左边」——后者在拖动中窗口若被
-  /// 系统移动会整体漂移，手感会突然跳一下。
-  double? _sideDragStartX;
-  double _sideDragStartW = 0;
+  // ---------------- 侧栏与拖拽调节 ----------------
 
   void _onSideDragStart(DragStartDetails d) {
     _sideDragStartX = d.globalPosition.dx;
@@ -530,143 +345,580 @@ class _ControlPanelState extends State<ControlPanel> {
     if (x0 == null) return;
     final next = (_sideDragStartW + (d.globalPosition.dx - x0))
         .clamp(_sideMin, _sideMax);
-    if (next == _sideW.value) return;
-    _sideW.value = next;
+    if (next != _sideW.value) _sideW.value = next;
   }
 
   void _onSideDragEnd(DragEndDetails d) {
     _sideDragStartX = null;
-    // 落手才写盘：拖动过程中每帧都存一次会把磁盘刷成筛子
     _s.sidebarWidth = _sideW.value;
     widget.onChanged();
   }
 
-  /// 双击手柄复位到默认宽度（和拖拽条双击还原一个习惯）
   void _resetSideWidth() {
-    _sideW.value = kSidebarWidthDefault;
+    _sideW.value = kSidebarWidthDefault.clamp(_sideMin, _sideMax);
     _s.sidebarWidth = _sideW.value;
     widget.onChanged();
   }
 
-  /// 外部把设置整个换掉之后（例如 [_importBackup]）跟着把侧栏宽度拉回一致。
-  ///
-  /// 注意只能拿当前设置和 [_sideW] 比，不能去比 oldWidget / newWidget 的
-  /// settings：AppState 是被外层持有的**同一个对象**，[_importBackup] 直接
-  /// 把它的 settings 字段换掉了，oldWidget.state.settings 读到的也已经是
-  /// 新值，两边永远相等，什么都检测不出来。
   void _syncSideWidthFromSettings() {
     final next = _s.sidebarWidth.clamp(_sideMin, _sideMax);
     if (next != _sideW.value) _sideW.value = next;
   }
 
-  @override
-  void didUpdateWidget(covariant ControlPanel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    _syncSideWidthFromSettings();
-  }
-
-  /// 拖拽手柄：1px 发丝线 + 左右各 3px 热区，悬停/拖动时整条亮起主色。
-  ///
-  /// 用 [GestureDetector] 的横向拖拽而不是 [Listener] 原始指针：
-  /// 横向 DragGestureRecognizer 会和内容区的纵向滚动竞争，方向判定后
-  /// 只有真正横拖才被这里吃掉，垂直滚动照常穿透到下面的列表。
   Widget _sidebarResizer() {
-    // 拖动中高亮那一档读的是 [_sideDragStartX]。以前拖手柄走的是整页 setState，
-    // 这一行顺带就跟着重画了；现在拖动不再 setState，所以显式挂在 [_sideW] 上
-    // ——宽度每帧都在变，亮不亮跟着重建，和以前一致。
     return ValueListenableBuilder<double>(
       valueListenable: _sideW,
-      builder: (context, _, _) => _resizerVisual(_sideDragStartX != null),
+      builder: (context, _, _) {
+        final hot = _sideDragStartX != null;
+        return MouseRegion(
+          cursor: SystemMouseCursors.resizeLeftRight,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onHorizontalDragStart: _onSideDragStart,
+            onHorizontalDragUpdate: _onSideDragUpdate,
+            onHorizontalDragEnd: _onSideDragEnd,
+            onDoubleTap: _resetSideWidth,
+            child: SizedBox(
+              width: _sideHandleHit,
+              child: Center(
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 120),
+                  curve: kMd3Curve,
+                  width: hot ? 2.5 : 1,
+                  color: hot ? _c.primary : _c.outlineVariant,
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 
-  Widget _resizerVisual(bool hot) {
-    return MouseRegion(
-      cursor: SystemMouseCursors.resizeLeftRight,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onHorizontalDragStart: _onSideDragStart,
-        onHorizontalDragUpdate: _onSideDragUpdate,
-        onHorizontalDragEnd: _onSideDragEnd,
-        onDoubleTap: _resetSideWidth,
-        child: SizedBox(
-          width: _sideHandleHit,
-          child: Center(
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 120),
-              curve: Curves.easeOutCubic,
-              width: hot ? 2 : 1,
-              color: hot ? _c.accentBorder : _c.chipBg,
+  Widget _sidebar() {
+    return ValueListenableBuilder<double>(
+      valueListenable: _sideW,
+      builder: (context, sideW, child) => SizedBox(
+        width: sideW,
+        child: ColoredBox(color: _c.sidebarBg, child: child),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _brandCard(),
+          const SizedBox(height: 6),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              children: [
+                for (final (index, icon, title) in _navItems)
+                  _navItem(
+                    index,
+                    icon,
+                    title,
+                    badgeCount:
+                        index == 1 && widget.state.cards.isNotEmpty
+                            ? widget.state.cards.length
+                            : null,
+                  ),
+              ],
             ),
           ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 14),
+            child: _navItem(4, Icons.info_outline_rounded, '关于'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _brandCard() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: _c.surfaceContainer,
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Row(
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: Image.asset(
+                'assets/logo.png',
+                width: 38,
+                height: 38,
+                filterQuality: FilterQuality.medium,
+              ),
+            ),
+            const SizedBox(width: 11),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Glance · 一瞥',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: _c.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '$appVersion · 桌面组件',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11, color: _c.onSurfaceVariant),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
       ),
     );
   }
 
-  /// 当前页内容。按需懒构建——以前每次 setState 会把 5 个页面全构建一遍，
-  /// 只挂一页也是白费力气。
+  /// MD3 Navigation Drawer 胶囊导航项。
+  Widget _navItem(
+    int index,
+    IconData icon,
+    String title, {
+    int? badgeCount,
+  }) {
+    final selected = _tab == index;
+    final animDur = _s.animations ? kMd3Fast : Duration.zero;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: HoverButton(
+        onPressed: () => _selectTab(index),
+        builder: (context, states) {
+          final hovered = states.contains(WidgetState.hovered) ||
+              states.contains(WidgetState.pressed);
+          final Color bg;
+          if (selected) {
+            bg = _c.primaryContainer;
+          } else if (hovered) {
+            bg = _c.hoverOverlay;
+          } else {
+            bg = Colors.transparent;
+          }
+          final fg = selected ? _c.onPrimaryContainer : _c.onSurfaceVariant;
+          return AnimatedContainer(
+            duration: animDur,
+            curve: kMd3Curve,
+            height: 44,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            decoration: BoxDecoration(
+              color: bg,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Row(
+              children: [
+                AnimatedScale(
+                  scale: selected ? 1.08 : 1.0,
+                  duration: animDur,
+                  curve: kMd3SpringCurve,
+                  child: Icon(icon, size: 19, color: fg),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight:
+                          selected ? FontWeight.w600 : FontWeight.w500,
+                      color: selected ? _c.onPrimaryContainer : _c.onSurface,
+                    ),
+                  ),
+                ),
+                AnimatedSwitcher(
+                  duration: animDur,
+                  transitionBuilder: (child, anim) => ScaleTransition(
+                    scale: anim,
+                    child: FadeTransition(opacity: anim, child: child),
+                  ),
+                  child: badgeCount == null
+                      ? const SizedBox.shrink(key: ValueKey('no-badge'))
+                      : Container(
+                          key: ValueKey('badge:$badgeCount:$selected'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: selected
+                                ? _c.primary
+                                : _c.secondaryContainer,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            '$badgeCount',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: selected
+                                  ? _c.onPrimary
+                                  : _c.onSecondaryContainer,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  // ---------------- 搜索 ----------------
+
+  static const List<(String, int, String, IconData)> _searchIndex = [
+    ('组件 插件 磁贴 添加 组件库 市场 预览 第三方 倒数日 纪念日 倒计时 番茄钟 专注', 0, '组件库', Icons.widgets_outlined),
+    (
+      '已放置 卡片 磁贴 尺寸 移除 删除 布局 背景 歌词 天气 时钟 日历 待办 性能 倒数日 纪念日 倒计时 番茄钟 专注',
+      1,
+      '已放置',
+      Icons.dashboard_customize_outlined,
+    ),
+    (
+      '外观 网格 间距 吸附 对齐 锁定 动画 材质 毛玻璃 云母 圆角 透明度 染色 染色程度 '
+          '底色 颜色 取色 莫奈 主题 深色 浅色 壁纸 刷新 模糊 图标 避开 避让 桌面网格',
+      2,
+      '外观',
+      Icons.palette_outlined,
+    ),
+    (
+      '面板配色 配色 主题色 莫奈 壁纸莫奈 自启 开机启动 启动 引导 向导 oobe 日志 备份 导出 导入 恢复 配置',
+      3,
+      '其他',
+      Icons.tune_outlined,
+    ),
+    ('关于 版本 作者 数据目录', 4, '关于', Icons.info_outline_rounded),
+  ];
+
+  List<(String, int, IconData)> _searchResults(String q0) {
+    final q = q0.trim().toLowerCase();
+    if (q.isEmpty) return const [];
+    return [
+      for (final (keywords, tab, label, icon) in _searchIndex)
+        if (keywords.toLowerCase().contains(q) ||
+            label.toLowerCase().contains(q))
+          (label, tab, icon),
+    ];
+  }
+
+  Widget _searchBox() {
+    return ValueListenableBuilder<String>(
+      valueListenable: _query,
+      builder: (context, text, _) {
+        return SizedBox(
+          width: 340,
+          height: 34,
+          child: TextBox(
+            controller: _searchCtrl,
+            focusNode: _searchFocus,
+            placeholder: '查找设置',
+            prefix: Padding(
+              padding: const EdgeInsets.only(left: 12),
+              child: Icon(
+                Icons.search_rounded,
+                size: 16,
+                color: _c.onSurfaceVariant,
+              ),
+            ),
+            suffix: AnimatedSwitcher(
+              duration: _s.animations ? kMd3Fast : Duration.zero,
+              transitionBuilder: (child, anim) => ScaleTransition(
+                scale: anim,
+                child: FadeTransition(opacity: anim, child: child),
+              ),
+              child: text.isEmpty
+                  ? const SizedBox.shrink(key: ValueKey('empty'))
+                  : GestureDetector(
+                      key: const ValueKey('clear'),
+                      onTap: () {
+                        _searchCtrl.clear();
+                        _query.value = '';
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 10),
+                        child: Icon(
+                          Icons.close_rounded,
+                          size: 15,
+                          color: _c.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+            ),
+            decoration: WidgetStateProperty.all(
+              BoxDecoration(
+                color: _c.surfaceContainerHigh,
+                borderRadius: BorderRadius.circular(999),
+                border: _searchFocus.hasFocus
+                    ? Border.all(
+                        color: _c.primary.withValues(alpha: 0.7),
+                        width: 1.5,
+                      )
+                    : null,
+              ),
+            ),
+            style: TextStyle(fontSize: 13, color: _c.onSurface),
+            onChanged: (v) => _query.value = v,
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _searchResultsPanel() {
+    return ValueListenableBuilder<String>(
+      valueListenable: _query,
+      builder: (context, query, _) {
+        final results = _searchResults(query);
+        if (results.isEmpty || !_searchFocus.hasFocus) {
+          return const SizedBox.shrink();
+        }
+        return Positioned(
+          top: 54,
+          left: 0,
+          right: 0,
+          child: Center(
+            child: TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: 1),
+              duration: const Duration(milliseconds: 160),
+              curve: kMd3Curve,
+              builder: (context, t, child) => Opacity(
+                opacity: t,
+                child: Transform.translate(
+                  offset: Offset(0, -6 * (1 - t)),
+                  child: child,
+                ),
+              ),
+              child: Container(
+                width: 360,
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: _c.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: _c.outlineVariant),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x3D000000),
+                      blurRadius: 24,
+                      offset: Offset(0, 10),
+                    ),
+                  ],
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final (label, tab, icon) in results)
+                      _searchResultRow(label, tab, icon),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _searchResultRow(String label, int tab, IconData icon) {
+    return HoverButton(
+      onPressed: () {
+        _selectTab(tab);
+        _query.value = '';
+        _searchCtrl.clear();
+        _searchFocus.unfocus();
+      },
+      builder: (context, states) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: states.contains(WidgetState.hovered)
+              ? _c.hoverOverlay
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 28,
+              height: 28,
+              decoration: BoxDecoration(
+                color: _c.secondaryContainer,
+                shape: BoxShape.circle,
+              ),
+              alignment: Alignment.center,
+              child: Icon(icon, size: 15, color: _c.onSecondaryContainer),
+            ),
+            const SizedBox(width: 11),
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(fontSize: 13, color: _c.onSurface),
+              ),
+            ),
+            Icon(
+              Icons.chevron_right_rounded,
+              size: 16,
+              color: _c.onSurfaceVariant,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ---------------- 标题栏与全屏自适应页面骨架 ----------------
+
+  Widget _titleBar() {
+    return SizedBox(
+      height: 52,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: (e) => beginWindowDrag(NativeWindow.panel, e),
+              child: Row(
+                children: [
+                  const SizedBox(width: 18),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(5),
+                    child: Image.asset(
+                      'assets/logo.png',
+                      width: 18,
+                      height: 18,
+                      filterQuality: FilterQuality.medium,
+                    ),
+                  ),
+                  const SizedBox(width: 9),
+                  Text(
+                    'Glance 设置',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: _c.onSurface,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Align(alignment: Alignment.center, child: _searchBox()),
+          Positioned(
+            right: 8,
+            top: 0,
+            bottom: 0,
+            child: Row(
+              children: [
+                WindowButton(
+                  icon: Icons.minimize_rounded,
+                  tooltip: '最小化',
+                  light: _c.light,
+                  onTap: () => NativeWindow.panel.minimize(),
+                ),
+                WindowButton(
+                  icon: Icons.crop_square_rounded,
+                  tooltip: '最大化 / 还原',
+                  light: _c.light,
+                  onTap: () => NativeWindow.panel.toggleMaximize(),
+                ),
+                WindowButton(
+                  icon: Icons.close_rounded,
+                  tooltip: '关闭',
+                  light: _c.light,
+                  danger: true,
+                  onTap: widget.onClose,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _currentPage() => switch (_tab) {
-        0 => _pageFrame('组件库', _library()),
-        1 => _pageFrame('已放置', _placed()),
-        2 => _pageFrame('外观', _appearance()),
-        3 => _pageFrame('其他', _other()),
-        _ => _pageFrame('关于', _about()),
+        0 => _pageFrame(
+            '组件库',
+            '浏览并添加内置桌面组件',
+            _library(1360),
+            maxWidth: 1360,
+          ),
+        1 => _pageFrame(
+            '已放置',
+            '管理桌面上的组件尺寸、背景与选项',
+            _placed(880),
+            maxWidth: 880,
+            headerTrailing: _placedHeaderActions(),
+          ),
+        2 => _pageFrame(
+            '外观',
+            '自定义主题、卡片材质、配色与桌面网格布局',
+            _appearance(880),
+            maxWidth: 880,
+          ),
+        3 => _pageFrame(
+            '其他',
+            '管理启动项、运行日志与配置备份',
+            _other(880),
+            maxWidth: 880,
+          ),
+        _ => _pageFrame(
+            '关于',
+            null,
+            _about(680),
+            maxWidth: 680,
+            centerHeader: true,
+          ),
       };
 
-  /// 页面切换动画：淡入 + 轻微上移（Win11 设置换页时的那种感觉）。
-  ///
-  /// 进和出用**不对称**的节奏：新页 200ms 缓动入场，旧页 100ms 快速
-  /// 淡出（easeInCubic 起手就猛退）。AnimatedSwitcher 默认新旧交叉淡变
-  /// 且时长相同，旧页文字会几乎全程挂在新页上——"切换时字体留存过久"
-  /// 就是对称交叉淡变留下的残影，缩短 reverseDuration 并加速退场解决。
   Widget _pageSwitcher() {
-    // 窗口最右边 6px 铺着缩放手柄（见 window_chrome.dart 的 resizeHandles，
-    // behavior: opaque），而 Flutter 默认把滚动条**紧贴 viewport 边缘**——整条
-    // 被手柄盖住，只有贴边那 1~2px 能点到，反馈里"滚动条根本点不到"就是它。
-    // 这里让滚动条往里收 10px 并加粗，彻底离开手柄的地盘。
+    final forward = _tab >= _prevTab;
     return ScrollbarTheme(
-      data: ScrollbarThemeData(
-        // Win11 设置同款：平时 4px 细线（常显），hover/拖住加粗到 10px 好抓。
-        //
-        // 反馈说滚动条"判定不好、会突然伸出来一下"——那是 fluent 滚动条的
-        // hover 态默认值在搞事：hoveringThickness 默认 16（比静止粗 6px），
-        // hoveringCrossAxisMargin / hoveringMainAxisMargin 默认 0（条向外跳
-        // 10px、两端还各伸长一截），expandContractAnimationDuration 默认
-        // Duration.zero（跳变不带动画）。滚动条的热区是"厚度+两侧边距"共
-        // 20px 宽的右缘竖条，鼠标扫过右缘（外观页一整排滑块就在边上）它就
-        // 瞬间加粗外跳，看起来像"突然伸出来"。把三个 hovering* 钉成与静止
-        // 同值（厚度除外）+ 给展开动画 120ms，hover 只加粗、不挪窝不变长。
-        thickness: 4,
-        hoveringThickness: 10,
-        crossAxisMargin: 10,
-        hoveringCrossAxisMargin: 10,
-        mainAxisMargin: 2,
-        hoveringMainAxisMargin: 2,
-        radius: const Radius.circular(5),
-        hoveringRadius: const Radius.circular(5),
+      data: const ScrollbarThemeData(
+        thickness: 5,
+        hoveringThickness: 9,
+        crossAxisMargin: 8,
+        hoveringCrossAxisMargin: 8,
+        mainAxisMargin: 6,
+        hoveringMainAxisMargin: 6,
+        radius: Radius.circular(999),
+        hoveringRadius: Radius.circular(999),
         minThumbLength: 48,
-        expandContractAnimationDuration: const Duration(milliseconds: 120),
-        contractDelay: const Duration(milliseconds: 200),
+        expandContractAnimationDuration: Duration(milliseconds: 120),
+        contractDelay: Duration(milliseconds: 200),
       ),
       child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 200),
-        reverseDuration: const Duration(milliseconds: 100),
-        switchInCurve: Curves.easeOutCubic,
-        switchOutCurve: Curves.easeInCubic,
+        duration: _s.animations ? kMd3Medium : Duration.zero,
+        reverseDuration:
+            _s.animations ? const Duration(milliseconds: 110) : Duration.zero,
+        switchInCurve: kMd3Curve,
+        switchOutCurve: kMd3ExitCurve,
         transitionBuilder: (child, animation) {
-          // 透明度线性（时长由 duration/reverseDuration 控制）；缓动曲线只给
-          // 位移。旧页退场时如果透明度也走 easeOutCubic，反向播放会在接近
-          // 完全不透明处滞留到最后一刻——"字体留存"就是这么来的。
+          if (!_s.animations) return child;
+          final isIncoming = child.key == ValueKey('page:$_tab');
+          final dy = isIncoming ? (forward ? 0.025 : -0.025) : 0.0;
           final slide = CurvedAnimation(
             parent: animation,
-            curve: Curves.easeOutCubic,
+            curve: kMd3Curve,
           );
           return FadeTransition(
             opacity: animation,
             child: SlideTransition(
               position: Tween<Offset>(
-                begin: const Offset(0, 0.012),
+                begin: Offset(0, dy),
                 end: Offset.zero,
               ).animate(slide),
               child: child,
@@ -681,336 +933,62 @@ class _ControlPanelState extends State<ControlPanel> {
     );
   }
 
-  /// 面板窗口的亚克力底。
-  ///
-  /// native 的 WCA 亚克力在这台 Win10 上渲染成整窗透明、还拖慢合成
-  /// （view_window.cpp 里有实测记录），所以走磁贴卡片同一套路：拿
-  /// [Wallpaper.image] 那张**预模糊的桌面截图**铺满窗口最底层，上面压一层
-  /// 主题色 tint——模糊桌面 + 半透明着色，观感就是 Windows 设置那种
-  /// Mica/亚克力方向。壁纸还没就绪时退回纯 tint，不会闪出一帧透明。
-  ///
-  /// tint 的不透明度刻意压得很高（壁纸只透出一成多一点）：透太多会跟卡片
-  /// 底色抢，文字对比度也保不住。桌面壁纸一换（Wallpaper.image 是
-  /// ValueNotifier），这里的背景就跟着变，和真亚克力"透出桌面"的语义一致。
-  Widget _acrylicBackdrop() {
-    final tint = _c.light ? const Color(0xE9F3F3F6) : const Color(0xEA171B1B);
-    return Positioned.fill(
-      child: ValueListenableBuilder<ui.Image?>(
-        valueListenable: Wallpaper.image,
-        builder: (context, img, _) {
-          if (img == null) return ColoredBox(color: tint);
-          return ClipRect(
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                // cover：等比铺满、超出裁掉，别把壁纸拉变形
-                FittedBox(
-                  fit: BoxFit.cover,
-                  clipBehavior: Clip.hardEdge,
-                  child: SizedBox(
-                    width: img.width.toDouble(),
-                    height: img.height.toDouble(),
-                    child: RawImage(image: img, fit: BoxFit.fill),
-                  ),
-                ),
-                ColoredBox(color: tint),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _sidebar() {
-    // 只有最外层那个 SizedBox 吃 [_sideW]，里面这一大坨（品牌卡 + 导航列表）
-    // 完全不关心宽度——所以宽度走 notifier、内容走 child，拖手柄时连侧栏
-    // 内部都不会重建，只有这个 SizedBox 改个宽度。
-    return ValueListenableBuilder<double>(
-      valueListenable: _sideW,
-      builder: (context, sideW, child) => SizedBox(
-        // 宽度由拖拽手柄控制（见 [_sidebarResizer]），双击手柄可复位
-        width: sideW,
-        child: child,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _brandCard(),
-          Expanded(
-            child: ListView(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              children: [
-                for (final (index, icon, title) in _navItems)
-                  _navItem(index, icon, title,
-                      // 已放置的卡片数量跟在标题后面，和旧导航栏的信息一致
-                      trailing: index == 1 && widget.state.cards.isNotEmpty
-                          ? '${widget.state.cards.length}'
-                          : null),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 4, 10, 10),
-            child: _navItem(4, Icons.info_outline, '关于'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// 侧栏顶部的品牌卡（对应 Win11 设置里的账户卡：头像 + 名称 + 说明）
-  Widget _brandCard() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
-      child: Row(
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(10),
-            child: Image.asset('assets/logo.png',
-                width: 38, height: 38, filterQuality: FilterQuality.medium),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('Glance · 一瞥',
-                    style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: _c.ink)),
-                const SizedBox(height: 2),
-                Text('v$appVersion · 桌面磁贴',
-                    style: TextStyle(fontSize: 11, color: _c.ink54)),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// 导航项：Win11 那种浅灰胶囊选中态（选中图标用主色，悬停浅浅一层），
-  /// 左侧一条主色小指示条随选中伸缩。全部动画用 easeOutCubic 缓动，
-  /// 起步快、收尾减速，跟 Win11 系统应用同一个节奏。
-  Widget _navItem(int index, IconData icon, String title, {String? trailing}) {
-    final selected = _tab == index;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 2),
-      child: HoverButton(
-        onPressed: () => setState(() => _tab = index),
-        builder: (context, states) {
-          final Color bg;
-          if (selected) {
-            bg = _c.navSelected;
-          } else if (states.contains(WidgetState.hovered) ||
-              states.contains(WidgetState.pressed)) {
-            bg = _c.navHover;
-          } else {
-            bg = Colors.transparent;
-          }
-          return AnimatedContainer(
-            duration: const Duration(milliseconds: 140),
-            curve: Curves.easeOutCubic,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Row(
-              children: [
-                // Win11 的选中指示条：3px 宽的圆头小竖条，选中时长出来
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 160),
-                  curve: Curves.easeOutCubic,
-                  width: 3,
-                  height: selected ? 16 : 0,
-                  margin: EdgeInsets.only(right: selected ? 9 : 0),
-                  decoration: BoxDecoration(
-                    color: _c.accent,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-                Icon(icon,
-                    size: 18, color: selected ? _c.accent : _c.ink60),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: AnimatedDefaultTextStyle(
-                    duration: const Duration(milliseconds: 140),
-                    curve: Curves.easeOutCubic,
-                    style: TextStyle(
-                        fontSize: 13,
-                        fontWeight:
-                            selected ? FontWeight.w600 : FontWeight.w400,
-                        color: selected ? _c.ink : _c.ink70),
-                    child: Text(title),
-                  ),
-                ),
-                if (trailing != null)
-                  Text(trailing,
-                      style: TextStyle(fontSize: 11, color: _c.ink38)),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  // ---------------- 设置搜索 ----------------
-
-  /// 搜索索引：关键词 -> 页面。纯静态表，加新分组时顺手补一行就行。
-  /// 做成"关键词集合"而不是精确标题：中文没有前缀匹配的必要，
-  /// 搜"备份"、"启动"这类词能直接命中分组才是想要的体验。
-  static const List<(String, int, String)> _searchIndex = [
-    ('组件 插件 添加 组件库 市场 预览 第三方', 0, '组件库'),
-    ('已放置 卡片 尺寸 移除 删除 布局', 1, '已放置'),
-    ('外观 网格 间距 吸附 对齐 锁定 动画 材质 毛玻璃 云母 圆角 透明度 '
-        '底色 颜色 取色 莫奈 主题 深色 浅色 壁纸 刷新 模糊', 2, '外观'),
-    ('自启 开机启动 启动 日志 备份 导出 导入 恢复', 3, '其他'),
-    ('关于 版本 作者', 4, '关于'),
-  ];
-
-  List<(String, int)> _searchResults(String q0) {
-    final q = q0.trim().toLowerCase();
-    if (q.isEmpty) return const [];
-    return [
-      for (final (keywords, tab, label) in _searchIndex)
-        if (keywords.toLowerCase().contains(q) ||
-            label.toLowerCase().contains(q))
-          (label, tab),
-    ];
-  }
-
-  /// 标题栏中间的搜索框（"查找设置"那个位置的的东西）
-  Widget _searchBox() {
-    return SizedBox(
-      width: 300,
-      height: 30,
-      child: TextBox(
-        controller: _searchCtrl,
-        focusNode: _searchFocus,
-        placeholder: '查找设置',
-        prefix: Padding(
-          padding: const EdgeInsets.only(left: 8),
-          child: Icon(Icons.search, size: 14, color: _c.ink38),
-        ),
-        style: const TextStyle(fontSize: 12),
-        // 只写 notifier：整页没有一处读关键词，敲字不该重建整个面板。
-        // 浮层自己订阅 [_query]，见 [_searchResultsPanel]。
-        onChanged: (v) => _query.value = v,
-      ),
-    );
-  }
-
-  /// 搜索结果浮层：标题栏正下方拉出一个卡片，点结果跳页。
-  /// 出现时是淡入 + 轻微上提的非线性动画，不是"啪"地闪现。
-  ///
-  /// 整块裹在 [ValueListenableBuilder] 里订阅 [_query]：输入和焦点变化都只
-  /// 走这一个通知，面板本体一次都不用重建。
-  Widget _searchResultsPanel() {
-    return ValueListenableBuilder<String>(
-      valueListenable: _query,
-      builder: (context, query, _) {
-        final results = _searchResults(query);
-        if (results.isEmpty || !_searchFocus.hasFocus) {
-          return const SizedBox.shrink();
-        }
-        return Positioned(
-          top: 48,
-          left: 0,
-          right: 0,
-          child: Center(
-            child: TweenAnimationBuilder<double>(
-              tween: Tween(begin: 0, end: 1),
-              duration: const Duration(milliseconds: 160),
-              curve: Curves.easeOutCubic,
-              builder: (context, t, child) => Opacity(
-                opacity: t,
-                child: Transform.translate(
-                  offset: Offset(0, -6 * (1 - t)),
-                  child: child,
-                ),
-              ),
-              child: Container(
-                width: 380,
-                decoration: BoxDecoration(
-                  color: _c.card,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: _c.cardBorder),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Color(0x33000000),
-                      blurRadius: 16,
-                      offset: Offset(0, 6),
-                    ),
-                  ],
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (final (label, tab) in results)
-                      _searchResultRow(label, tab),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _searchResultRow(String label, int tab) {
-    return HoverButton(
-      onPressed: () {
-        // 只有换页要重建面板；关键词、清空输入框、失焦都走 notifier
-        // （unfocus 触发的那次 [_onSearchFocusChanged] 会让浮层自己收起来）
-        setState(() => _tab = tab);
-        _query.value = '';
-        _searchCtrl.clear();
-        _searchFocus.unfocus();
-      },
-      builder: (context, states) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-        decoration: BoxDecoration(
-          color: states.contains(WidgetState.hovered)
-              ? _c.navHover
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Row(children: [
-          Icon(Icons.search, size: 13, color: _c.ink38),
-          const SizedBox(width: 10),
-          Expanded(
-              child: Text(label,
-                  style: TextStyle(fontSize: 12.5, color: _c.ink70))),
-          Icon(Icons.chevron_right, size: 12, color: _c.ink24),
-        ]),
-      ),
-    );
-  }
-
-  /// 内容页的标准骨架：大标题 + 可滚动内容（Win11 设置那种 28px 页题）
-  Widget _pageFrame(String title, Widget content) {
-    // 把这一页的 controller 塞进 PrimaryScrollController：页里的 ListView
-    // 没显式给 controller，会自己吃下这一个，外面就能拿它推位置。
+  /// 页面骨架：页头与 ListView 内条目分别居中限宽，ListView 自身占满全宽以固定滚动条在最右缘。
+  Widget _pageFrame(
+    String title,
+    String? subtitle,
+    Widget content, {
+    required double maxWidth,
+    Widget? headerTrailing,
+    bool centerHeader = false,
+  }) {
     return PrimaryScrollController(
       controller: _pageScroll.putIfAbsent(_tab, ScrollController.new),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(32, 20, 32, 10),
-            child: Text(title,
-                style: TextStyle(
-                    fontSize: 28,
-                    fontWeight: FontWeight.w600,
-                    color: _c.ink)),
+            padding: const EdgeInsets.fromLTRB(32, 20, 32, 14),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxWidth),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: centerHeader
+                            ? CrossAxisAlignment.center
+                            : CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            style: TextStyle(
+                              fontSize: 28,
+                              fontWeight: FontWeight.w600,
+                              color: _c.onSurface,
+                              letterSpacing: -0.4,
+                            ),
+                          ),
+                          if (subtitle != null) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              subtitle,
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: _c.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    ?headerTrailing,
+                  ],
+                ),
+              ),
+            ),
           ),
-          // 中键自动滚动的拾取层：包在页面内容外面。translucent 保证指针事件
-          // 照常往下传给 ListView，正常滚动和点击都不受影响。
           Expanded(
             child: MouseRegion(
               cursor: _autoScrolling
@@ -1031,13 +1009,17 @@ class _ControlPanelState extends State<ControlPanel> {
     );
   }
 
+  Widget _centeredSlot(double maxWidth, Widget child) {
+    return Center(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxWidth),
+        child: child,
+      ),
+    );
+  }
+
   // ---------------- 中键自动滚动 ----------------
 
-  /// 中键按下：记下起点和当时的滚动位置，进入自动滚动。
-  ///
-  /// 反馈 Fb0007 —— 提反馈的人滚轮是坏的，页面只能靠中键拖着翻，
-  /// 滚动条又点不到。所以补一个 Windows 上很常见但这里一直缺的自动滚动。
-  /// 4 = Flutter 的 kMiddleButton（buttons 位掩码）。
   void _onAutoScrollDown(PointerDownEvent e) {
     if ((e.buttons & 4) == 0) return;
     final ctrl = _pageScroll[_tab];
@@ -1054,11 +1036,13 @@ class _ControlPanelState extends State<ControlPanel> {
     final ctrl = _pageScroll[_tab];
     if (ctrl == null || !ctrl.hasClients) return;
     final dy = e.position.dy - _autoScrollOrigin!.dy;
-    // 鼠标往下拖 = 内容往上走 = 视口位置变大，和 Windows 自动滚动同向。
-    // 1.8 倍是手感值：1:1 太黏，太大容易飘。
     final target = _autoScrollBase + dy * 1.8;
-    ctrl.jumpTo(target.clamp(
-        ctrl.position.minScrollExtent, ctrl.position.maxScrollExtent));
+    ctrl.jumpTo(
+      target.clamp(
+        ctrl.position.minScrollExtent,
+        ctrl.position.maxScrollExtent,
+      ),
+    );
   }
 
   void _onAutoScrollEnd(PointerEvent e) {
@@ -1069,139 +1053,64 @@ class _ControlPanelState extends State<ControlPanel> {
     });
   }
 
-  // ---------------- 标题栏（无边框窗口专用） ----------------
-
-  Widget _titleBar() {
-    return Container(
-      height: 44,
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: _c.chipBg)),
-      ),
-      child: Stack(children: [
-        // 左侧品牌 + 可拖区域。搜索框是 Stack 里的独立兄弟节点，压在
-        // 拖动区上方——TextBox 命中时事件到不了下面的拖动 Listener，
-        // 搜索框里点按就不会把窗口拖走。
-        Positioned.fill(
-          child: Listener(
-            behavior: HitTestBehavior.opaque,
-            onPointerDown: _onTitleDrag,
-            child: Row(children: [
-              const SizedBox(width: 16),
-              Image.asset('assets/logo.png',
-                  width: 16, height: 16,
-                  filterQuality: FilterQuality.medium),
-              const SizedBox(width: 8),
-              Text('Glance 设置',
-                  style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: _c.ink)),
-            ]),
-          ),
-        ),
-        // 标题栏正中的搜索框（对齐 Win11 设置的"查找设置"位置）
-        Align(
-          alignment: Alignment.center,
-          child: _searchBox(),
-        ),
-        // 右上角窗口按钮
-        Positioned(
-          right: 4,
-          top: 0,
-          bottom: 0,
-          child: Row(children: [
-            WindowButton(
-              icon: Icons.minimize_rounded,
-              tooltip: '最小化',
-              light: _c.light,
-              onTap: () => NativeWindow.panel.minimize(),
-            ),
-            WindowButton(
-              icon: Icons.crop_square_rounded,
-              tooltip: '最大化 / 还原',
-              light: _c.light,
-              onTap: () => NativeWindow.panel.toggleMaximize(),
-            ),
-            WindowButton(
-              icon: Icons.close_rounded,
-              tooltip: '关闭',
-              light: _c.light,
-              danger: true,
-              onTap: widget.onClose,
-            ),
-          ]),
-        ),
-      ]),
-    );
-  }
-
-  void _onTitleDrag(PointerDownEvent e) =>
-      beginWindowDrag(NativeWindow.panel, e);
-
   // ---------------- 组件库 ----------------
 
-  Widget _library() {
+  Widget _library(double maxWidth) {
     final plugins = builtinCatalog();
-    // 「已放置 N」那个角标以前是每个磁贴自己 where().length 扫一遍 cards：
-    // 磁贴数 × 卡片数 次比较，一次建页就是几百次。这里一次数成表往下传。
     final placedBy = <String, int>{};
     for (final c in widget.state.cards) {
       placedBy[c.pluginId] = (placedBy[c.pluginId] ?? 0) + 1;
     }
     return ListView(
-      padding: const EdgeInsets.fromLTRB(28, 4, 28, 24),
+      padding: const EdgeInsets.fromLTRB(32, 4, 32, 32),
       children: [
-        _group(
-          title: '组件',
-          icon: Icons.widgets_outlined,
-          children: [
-            if (plugins.isEmpty)
-              Padding(
-                padding: EdgeInsets.symmetric(vertical: 20),
-                child: Center(
-                    child: Text('没有可用的插件',
-                        style: TextStyle(color: _c.ink30, fontSize: 12))),
-              )
-            else
-              // 统一磁贴：概览图全部按同一块 4x4 画布渲染（见
-              // panel_preview.dart 的 kPreviewGrid），预览区因此统一成 1:1——
-              // 时钟、天气、日历摆在一起终于一样大，字体缩放基准也一致。
-              //
-              // 布局用 Wrap 而不是 GridView：列宽由容器宽度决定（3/2/1 列），
-              // 磁贴高度 = 预览区（随列宽走、单列时封顶）+ 信息区定高。
-              // 单列时磁贴太宽，预览区若不封顶，图会被撑得离谱。
-              LayoutBuilder(
-                builder: (context, box) {
-                  final cols = box.maxWidth > 920
-                      ? 3
-                      : box.maxWidth > 520
-                          ? 2
-                          : 1;
-                  const gap = 14.0;
-                  const infoH = 104.0;
-                  final tileW = (box.maxWidth - (cols - 1) * gap) / cols;
-                  // 预览区边长 ≈ 列宽（方形）；只有单列超宽时封顶
-                  final previewH = tileW.clamp(220.0, 420.0);
-                  Widget tile(BuiltinSpec p) => SizedBox(
-                        width: tileW,
-                        height: previewH + infoH,
-                        child: _pluginCard(p, placedBy),
-                      );
+        _centeredSlot(
+          maxWidth,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (plugins.isEmpty)
+                _emptyBox(Icons.widgets_outlined, '暂无可用组件')
+              else
+                LayoutBuilder(
+                  builder: (context, box) {
+                    final cols = box.maxWidth > 1100
+                        ? 4
+                        : (box.maxWidth > 780
+                            ? 3
+                            : (box.maxWidth > 480 ? 2 : 1));
+                    const gap = 16.0;
+                    const infoH = 122.0;
+                    final tileW = (box.maxWidth - (cols - 1) * gap) / cols;
+                    final previewH = (tileW * 0.72).clamp(176.0, 290.0);
 
-                  return Wrap(
-                    spacing: gap,
-                    runSpacing: gap,
-                    children: [for (final p in plugins) tile(p)],
-                  );
-                },
+                    return Wrap(
+                      spacing: gap,
+                      runSpacing: gap,
+                      children: [
+                        for (var i = 0; i < plugins.length; i++)
+                          SizedBox(
+                            width: tileW,
+                            height: previewH + infoH,
+                            child: Md3Entrance(
+                              index: i,
+                              animate: _s.animations,
+                              child: _pluginCard(plugins[i], placedBy),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+              const SizedBox(height: 18),
+              Padding(
+                padding: const EdgeInsets.only(left: 4),
+                child: Text(
+                  '所有组件均为内置，随应用更新。',
+                  style: TextStyle(color: _c.onSurfaceMuted, fontSize: 12),
+                ),
               ),
-          ],
-        ),
-        Padding(
-          padding: const EdgeInsets.only(top: 2),
-          child: Text(
-            '组件内置在应用里，随版本一起更新。',
-            style: TextStyle(color: _c.ink30, fontSize: 11, height: 1.5),
+            ],
           ),
         ),
       ],
@@ -1210,126 +1119,118 @@ class _ControlPanelState extends State<ControlPanel> {
 
   Widget _pluginCard(BuiltinSpec p, Map<String, int> placedBy) {
     final placed = placedBy[p.id] ?? 0;
-    // singleton 随清单一并移除；内置组件允许多开，唯一限制是"每块屏最多一个"
     final screenFull = !(widget.canAdd?.call(p.id) ?? true);
-    final blocked = screenFull;
-    return _TileHover(
+    return Md3TileHover(
+      colors: _c,
+      animate: _s.animations,
       child: Container(
         decoration: BoxDecoration(
-          color: _c.card,
-          borderRadius: BorderRadius.circular(_kRadius),
-          border: Border.all(color: _c.cardBorder),
+          color: _c.surfaceContainer,
+          borderRadius: BorderRadius.circular(kMd3CardRadius),
         ),
         clipBehavior: Clip.antiAlias,
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // 预览井：比卡片底色深/浅一档的"展台"，概览图坐在正中——
-            // 图自带底色和发丝描边（见 BuiltinPreview），和井底自然分层，
-            // 轮廓清晰又不会像被硬贴上去。
             Expanded(
-              child: ColoredBox(
-                color: _c.light
-                    ? const Color(0x08000000)
-                    : const Color(0x2E000000),
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: ClipRect(
-                    child: SizedBox.expand(
-                      child: FittedBox(
-                        fit: BoxFit.contain,
-                        child: BuiltinPreview(
-                          key: ValueKey('preview:${p.id}'),
-                          spec: p,
-                          light: _c.light,
-                        ),
+              child: Container(
+                margin: const EdgeInsets.fromLTRB(10, 10, 10, 0),
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: _c.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: ClipRect(
+                  child: SizedBox.expand(
+                    child: FittedBox(
+                      fit: BoxFit.contain,
+                      child: BuiltinPreview(
+                        key: ValueKey('preview:${p.id}'),
+                        spec: p,
+                        light: _c.light,
                       ),
                     ),
                   ),
                 ),
               ),
             ),
-            // 信息区定高：预览区吃掉剩余高度，任何卡片宽度下信息排布一致
             SizedBox(
-              height: 104,
+              height: 122,
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
-                        Flexible(
-                          child: Text(p.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: _c.ink)),
+                        Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: _c.secondaryContainer,
+                            shape: BoxShape.circle,
+                          ),
+                          alignment: Alignment.center,
+                          child: Icon(
+                            iconDataFor(p.icon),
+                            size: 15,
+                            color: _c.onSecondaryContainer,
+                          ),
+                        ),
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: Text(
+                            p.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w600,
+                              color: _c.onSurface,
+                            ),
+                          ),
                         ),
                         const SizedBox(width: 6),
-                        // 版本做成小胶囊徽章：元信息的"身份"一眼可辨，
-                        // 也不会和标题抢视觉重量
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 6, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: _c.chipBg,
-                            borderRadius: BorderRadius.circular(5),
+                        _miniTag('v${p.version}'),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      p.description,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.35,
+                        color: _c.onSurfaceVariant,
+                      ),
+                    ),
+                    const Spacer(),
+                    Row(
+                      children: [
+                        if (placed > 0)
+                          _miniTag('已放置 $placed', highlighted: true),
+                        const Spacer(),
+                        Tooltip(
+                          message:
+                              screenFull ? '每块屏幕最多放置一个' : '添加到桌面',
+                          child: Md3PillButton(
+                            colors: _c,
+                            label: screenFull ? '每屏上限' : '添加',
+                            icon: screenFull ? null : Icons.add_rounded,
+                            variant: screenFull
+                                ? Md3PillVariant.tonal
+                                : Md3PillVariant.filled,
+                            onPressed: screenFull
+                                ? null
+                                : () {
+                                    widget.onAdd(p);
+                                    if (mounted) setState(() {});
+                                  },
                           ),
-                          child: Text('v${p.version}',
-                              style: TextStyle(
-                                  fontSize: 9.5,
-                                  height: 1.15,
-                                  color: _c.ink54)),
                         ),
                       ],
                     ),
-                    if (p.description.isNotEmpty) ...[
-                      const SizedBox(height: 3),
-                      Text(p.description,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                              fontSize: 11, color: _c.ink38)),
-                    ],
-                    const Spacer(),
-                    Row(children: [
-                      if (placed > 0)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 7, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: _c.accentBg,
-                            borderRadius: BorderRadius.circular(5),
-                          ),
-                          child: Text('已放置 $placed',
-                              style: TextStyle(
-                                  fontSize: 10,
-                                  height: 1.2,
-                                  color: _c.accentSoft)),
-                        ),
-                      const Spacer(),
-                      Tooltip(
-                        message: screenFull
-                            ? '该组件每块屏幕最多放置一个'
-                            : '添加到桌面',
-                        child: FilledButton(
-                          onPressed: blocked
-                              ? null
-                              : () {
-                                  widget.onAdd(p);
-                                  // 导航项标题上有已放置数量，添加后要刷新
-                                  if (mounted) setState(() {});
-                                },
-                          child: Text(
-                              screenFull ? '每屏一个' : '添加',
-                              style: const TextStyle(fontSize: 12)),
-                        ),
-                      ),
-                    ]),
                   ],
                 ),
               ),
@@ -1342,232 +1243,393 @@ class _ControlPanelState extends State<ControlPanel> {
 
   // ---------------- 已放置 ----------------
 
-  Widget _placed() {
+  Widget? _placedHeaderActions() {
+    final cards = widget.state.cards;
+    if (cards.length <= 1) return null;
+    final allExpanded = cards.every((c) => _expandedCards.contains(c.id));
+    return Md3PillButton(
+      colors: _c,
+      icon: allExpanded
+          ? Icons.unfold_less_rounded
+          : Icons.unfold_more_rounded,
+      label: allExpanded ? '全部收起' : '全部展开',
+      variant: Md3PillVariant.tonal,
+      onPressed: () {
+        setState(() {
+          if (allExpanded) {
+            _expandedCards.clear();
+          } else {
+            _expandedCards
+              ..clear()
+              ..addAll(cards.map((c) => c.id));
+          }
+        });
+      },
+    );
+  }
+
+  Widget _placed(double maxWidth) {
     final cards = widget.state.cards;
     if (cards.isEmpty) {
-      return Center(
-          child: Text('还没有放置任何组件',
-              style: TextStyle(color: _c.ink30, fontSize: 12)));
+      return ListView(
+        padding: const EdgeInsets.fromLTRB(32, 4, 32, 32),
+        children: [
+          _centeredSlot(
+            maxWidth,
+            _emptyBox(
+              Icons.dashboard_customize_outlined,
+              '尚未添加任何组件',
+              actionLabel: '前往组件库添加',
+              onAction: () => _selectTab(0),
+            ),
+          ),
+        ],
+      );
     }
-    // 按 builder 建而不是一次性 children:：每一行都是一整套 fluent 控件
-    // （背景图选择器 + 尺寸选择 + 每个设置项的控件），卡片多了以后一次性
-    // 全建出来纯属白费——滚动条/physics/外观都不变，builder 只是把
-    // viewport 外的行留到快滚到时再建。
     return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(28, 4, 28, 24),
+      padding: const EdgeInsets.fromLTRB(32, 4, 32, 32),
       itemCount: cards.length,
-      itemBuilder: (context, i) => _cardRow(cards[i]),
+      itemBuilder: (context, i) => _centeredSlot(
+        maxWidth,
+        Md3Entrance(
+          key: ValueKey('placed:${cards[i].id}'),
+          index: i,
+          animate: _s.animations,
+          child: _cardRow(cards[i]),
+        ),
+      ),
     );
   }
 
   Widget _cardRow(WidgetCard card) {
     final plugin = builtinSpecById(card.pluginId);
-    final expanded = widget.focusCardId == card.id;
+    final focused = widget.focusCardId == card.id;
+    final expanded = _expandedCards.contains(card.id);
+    final hasCustomBg = (card.settings['bgImage'] as String?)?.isNotEmpty == true;
+
+    final detailRows = <Widget>[
+      if (plugin != null) _sizeRow(card, plugin),
+      _bgPickerRow(card),
+      if (plugin != null)
+        for (final f in plugin.settings) _settingField(card, f),
+    ];
+
     return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(14),
+      margin: const EdgeInsets.only(bottom: 14),
       decoration: BoxDecoration(
-        color: _c.card,
-        borderRadius: BorderRadius.circular(_kRadius),
-        border: Border.all(
-            color: expanded ? _c.accentBorder : _c.cardBorder),
+        color: _c.surfaceContainer,
+        borderRadius: BorderRadius.circular(kMd3CardRadius),
+        border: focused
+            ? Border.all(color: _c.primary.withValues(alpha: 0.65), width: 1.5)
+            : null,
       ),
+      clipBehavior: Clip.antiAlias,
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: _c.iconTile,
-                  borderRadius: BorderRadius.circular(9),
+          HoverButton(
+            onPressed: () {
+              setState(() {
+                if (expanded) {
+                  _expandedCards.remove(card.id);
+                } else {
+                  _expandedCards.add(card.id);
+                }
+              });
+            },
+            builder: (context, states) {
+              final hover = states.contains(WidgetState.hovered);
+              return Container(
+                padding: const EdgeInsets.fromLTRB(18, 14, 14, 14),
+                color: hover ? _c.hoverOverlay : Colors.transparent,
+                child: Row(
+                  children: [
+                    Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(
+                        color: focused
+                            ? _c.primaryContainer
+                            : _c.secondaryContainer,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      alignment: Alignment.center,
+                      child: Icon(
+                        iconDataFor(plugin?.icon),
+                        size: 20,
+                        color: focused
+                            ? _c.onPrimaryContainer
+                            : _c.onSecondaryContainer,
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Text(
+                                plugin?.name ?? card.pluginId,
+                                style: TextStyle(
+                                  fontSize: 14.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: _c.onSurface,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              _miniTag(card.size, highlighted: focused),
+                              if (hasCustomBg) ...[
+                                const SizedBox(width: 6),
+                                _miniTag('自定义背景'),
+                              ],
+                            ],
+                          ),
+                          if (plugin != null &&
+                              plugin.description.isNotEmpty) ...[
+                            const SizedBox(height: 3),
+                            Text(
+                              plugin.description,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: _c.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    Tooltip(
+                      message: '移除组件',
+                      child: IconButton(
+                        icon: Icon(
+                          Icons.delete_outline_rounded,
+                          size: 18,
+                          color: _c.onSurfaceVariant,
+                        ),
+                        onPressed: () {
+                          _expandedCards.remove(card.id);
+                          widget.onRemove(card);
+                          if (mounted) setState(() {});
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    AnimatedRotation(
+                      turns: expanded ? 0.5 : 0.0,
+                      duration: _s.animations ? kMd3Medium : Duration.zero,
+                      curve: kMd3Curve,
+                      child: Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: 22,
+                        color: _c.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
                 ),
-                alignment: Alignment.center,
-                // spec.icon 是 iconDataFor 的语义名，用 Icon 渲染——
-                // 以前直接 Text(emoji)，'✓' 这类符号字形缺失就成方框
-                child: Icon(iconDataFor(plugin?.icon),
-                    size: 18, color: _c.ink),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(plugin?.name ?? card.pluginId,
-                    style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: _c.ink)),
-              ),
-              Tooltip(
-                message: '移除',
-                child: IconButton(
-                  icon: Icon(Icons.delete_outline,
-                      size: 18, color: _c.ink38),
-                  onPressed: () {
-                    widget.onRemove(card);
-                    if (mounted) setState(() {});
-                  },
-                ),
-              ),
-            ],
+              );
+            },
           ),
-          const SizedBox(height: 8),
-          _bgPicker(card),
-          if (plugin != null) ...[
-            const SizedBox(height: 8),
-            _sizePicker(card, plugin),
-            if (plugin.settings.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              Container(height: 1, color: _c.chipBg),
-              const SizedBox(height: 10),
-              for (final f in plugin.settings) _settingField(card, f),
-            ],
-          ],
+          Md3Expandable(
+            expanded: expanded,
+            animate: _s.animations,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < detailRows.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 3),
+                    Container(
+                      decoration: BoxDecoration(
+                        color: _c.surfaceContainerHigh,
+                        borderRadius: Md3Section.radiusFor(
+                          i,
+                          detailRows.length,
+                        ),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: detailRows[i],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _sizePicker(WidgetCard card, BuiltinSpec plugin) {
-    return Wrap(
-      spacing: 6,
-      runSpacing: 6,
-      children: [
-        for (final s in plugin.sizes)
-          GestureDetector(
-            onTap: () {
-              card.size = s;
-              _commit();
-            },
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 160),
-              curve: Curves.easeOutCubic,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              decoration: BoxDecoration(
-                color: card.size == s
-                    ? _c.accentBg
-                    : _c.chipBg,
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Text(s,
-                  style: TextStyle(
-                      fontSize: 11,
-                      color: card.size == s ? _c.accentSoft : _c.ink54)),
-            ),
-          ),
-      ],
+  Widget _miniTag(String text, {bool highlighted = false}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+      decoration: BoxDecoration(
+        color: highlighted ? _c.primaryContainer : _c.secondaryContainer,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          color: highlighted ? _c.onPrimaryContainer : _c.onSecondaryContainer,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
     );
   }
 
-  /// 设置项控件类型与 Electron 版一致：boolean / select / number / 其余按文本
-  /// 每卡自定义背景图（Fluent 形态）：缩略图 + 状态行 + 图标按钮。
-  /// 选图复制到 userdata/bg/，卡片的 bgImage 设置只存文件名；
-  /// 可读性由 card_view 按图片实测亮度自动翻转文字色，这里只把结果说出来。
-  Widget _bgPicker(WidgetCard card) {
+  Widget _sizeRow(WidgetCard card, BuiltinSpec plugin) {
+    return Md3SettingRow(
+      colors: _c,
+      title: '组件尺寸',
+      subtitle: '调整该卡片在桌面网格中占据的行列大小',
+      trailing: Flexible(
+        flex: 0,
+        child: Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          alignment: WrapAlignment.end,
+          children: [
+            for (final s in plugin.sizes)
+              Md3ChoiceChip(
+                colors: _c,
+                label: s,
+                selected: card.size == s,
+                onTap: () {
+                  card.size = s;
+                  _commit();
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _bgPickerRow(WidgetCard card) {
     final current = card.settings['bgImage'] as String?;
-    // 落没落盘查 [_bgFiles]（见 [_bgFileReady]），build 里不做同步 stat。
-    // file 只在确认存在时才建出来：下面两处用它的分支正好都是"确认存在"。
     final file = current == null || current.isEmpty
         ? null
         : (_bgFileReady(current)
             ? File(p.join(widget.store.dir, 'bg', current))
             : null);
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(6),
-          child: Container(
-            width: 44,
-            height: 44,
-            color: _c.chipBg,
-            child: file != null
-                ? Image.file(file, fit: BoxFit.cover, gaplessPlayback: true)
-                : Center(
-                    child: Icon(Icons.image_outlined,
-                        size: 16, color: _c.ink38)),
-          ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('背景图片',
-                  style: TextStyle(fontSize: 13, color: _c.ink)),
-              const SizedBox(height: 2),
-              ValueListenableBuilder<int>(
-                valueListenable: CardView.bgRevision,
-                builder: (context, _, _) {
-                  String status;
-                  if (file == null) {
-                    status = '未设置 · 使用主题材质（云母/毛玻璃）';
-                  } else {
-                    final l = CardView.bgLuminance(file.path);
-                    final adapt = l == null
-                        ? ''
-                        : (l > 0.5 ? ' · 浅色图，文字已自动切黑' : ' · 深色图，文字已自动切白');
-                    status = '$current$adapt';
-                  }
-                  return Text(status,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11, color: _c.ink38));
-                },
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(12),
+            child: Container(
+              width: 46,
+              height: 46,
+              decoration: BoxDecoration(
+                color: _c.surfaceContainer,
+                borderRadius: BorderRadius.circular(12),
               ),
-            ],
-          ),
-        ),
-        Button(
-          onPressed: () async {
-            final picked = await FilePicker.pickFiles(type: FileType.image);
-            // 13.x：取消时返回空列表，不再是 null
-            if (picked.isEmpty) return;
-            final path = picked.single.path;
-            if (path == null) return;
-            final dir = Directory(p.join(widget.store.dir, 'bg'));
-            await dir.create(recursive: true);
-            final ext = path.split('.').last.toLowerCase();
-            final name = '${card.id}.$ext';
-            if (current != null && current != name) {
-              final old = File(p.join(dir.path, current));
-              if (old.existsSync()) old.deleteSync();
-              // 换图顺手把旧文件从 [_bgFiles] 里摘掉，否则别的卡片要是碰巧
-              // 还指着同名文件，会读到一条"还在"的过期记录
-              _bgFiles.remove(current);
-            }
-            await File(path).copy(p.join(dir.path, name));
-            // 文件确实写下来了才登记——这样紧接着的 setState 就能直接显示
-            // 缩略图，不用等 build 里再去 stat 一趟
-            _bgFiles[name] = true;
-            card.settings['bgImage'] = name;
-            _commit();
-            if (mounted) setState(() {});
-          },
-          child: Row(mainAxisSize: MainAxisSize.min, children: [
-            const Icon(Icons.image_outlined, size: 14),
-            const SizedBox(width: 6),
-            Text(current == null ? '选择图片' : '更换'),
-          ]),
-        ),
-        if (current != null)
-          Padding(
-            padding: const EdgeInsets.only(left: 8),
-            child: Button(
-              onPressed: () {
-                final old = File(p.join(widget.store.dir, 'bg', current));
-                if (old.existsSync()) old.deleteSync();
-                _bgFiles.remove(current);
-                card.settings.remove('bgImage');
-                _commit();
-                if (mounted) setState(() {});
-              },
-              child: const Text('清除',
-                  style: TextStyle(color: Color(0xFFD13438))),
+              child: file != null
+                  ? Image.file(file, fit: BoxFit.cover, gaplessPlayback: true)
+                  : Center(
+                      child: Icon(
+                        Icons.image_outlined,
+                        size: 20,
+                        color: _c.onSurfaceVariant,
+                      ),
+                    ),
             ),
           ),
-      ],
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '背景图片',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                    color: _c.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                ValueListenableBuilder<int>(
+                  valueListenable: CardView.bgRevision,
+                  builder: (context, _, _) {
+                    String status;
+                    if (file == null) {
+                      status = '使用主题材质';
+                    } else {
+                      final l = CardView.bgLuminance(file.path);
+                      final adapt = l == null
+                          ? ''
+                          : (l > 0.5 ? ' · 已适配深色文字' : ' · 已适配浅色文字');
+                      status = '$current$adapt';
+                    }
+                    return Text(
+                      status,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: _c.onSurfaceVariant,
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          Md3PillButton(
+            colors: _c,
+            icon: Icons.image_outlined,
+            label: current == null ? '选择图片' : '更换',
+            variant: Md3PillVariant.tonal,
+            onPressed: () async {
+              final picked = await FilePicker.pickFiles(type: FileType.image);
+              if (picked.isEmpty) return;
+              final path = picked.single.path;
+              if (path == null) return;
+              final dir = Directory(p.join(widget.store.dir, 'bg'));
+              await dir.create(recursive: true);
+              final ext = path.split('.').last.toLowerCase();
+              final name = '${card.id}.$ext';
+              if (current != null && current != name) {
+                final old = File(p.join(dir.path, current));
+                if (old.existsSync()) old.deleteSync();
+                _bgFiles.remove(current);
+              }
+              await File(path).copy(p.join(dir.path, name));
+              _bgFiles[name] = true;
+              card.settings['bgImage'] = name;
+              _commit();
+              if (mounted) setState(() {});
+            },
+          ),
+          if (current != null)
+            Padding(
+              padding: const EdgeInsets.only(left: 8),
+              child: Md3PillButton(
+                colors: _c,
+                label: '清除',
+                variant: Md3PillVariant.dangerTonal,
+                onPressed: () {
+                  final old = File(p.join(widget.store.dir, 'bg', current));
+                  if (old.existsSync()) old.deleteSync();
+                  _bgFiles.remove(current);
+                  card.settings.remove('bgImage');
+                  _commit();
+                  if (mounted) setState(() {});
+                },
+              ),
+            ),
+        ],
+      ),
     );
   }
 
@@ -1580,11 +1642,12 @@ class _ControlPanelState extends State<ControlPanel> {
         ? card.settings[key]
         : (plugin?.defaultSettings()[key] ?? f['default']);
 
-    Widget control;
+    final Widget control;
     switch (f['type']) {
       case 'boolean':
-        control = ToggleSwitch(
-          checked: current == true,
+        control = Md3Switch(
+          colors: _c,
+          value: current == true,
           onChanged: (v) {
             card.settings[key] = v;
             _commit();
@@ -1602,8 +1665,9 @@ class _ControlPanelState extends State<ControlPanel> {
           items: [
             for (final o in options)
               ComboBoxItem(
-                  value: '${o['value']}',
-                  child: Text('${o['label'] ?? o['value']}'))
+                value: '${o['value']}',
+                child: Text('${o['label'] ?? o['value']}'),
+              ),
           ],
           onChanged: (v) {
             if (v == null) return;
@@ -1618,18 +1682,17 @@ class _ControlPanelState extends State<ControlPanel> {
         final v = ((current as num?)?.toDouble() ?? min).clamp(min, max);
         control = SizedBox(
           width: 220,
-          // 没有标签（标签在 [_settingField] 外面的那一列），所以只留滑块 + 数值
-          child: _DragSlider(
+          child: Md3DragSlider(
+            colors: _c,
             value: v,
             min: min,
             max: max,
             divisions: ((max - min) / step).round().clamp(1, 1000),
-            // 显示的是**存下去**的那个值：滑块给的是连续值，而落盘前要按 step
-            // 对齐（见 [snapNumber]），显示跟着对齐后的值才不会和设置对不上
             format: (dv) => formatNumber(
-                snapNumber(dv, min, step).toDouble(), step),
-            valueStyle: TextStyle(fontSize: 11, color: _c.ink60),
-            valueWidth: 34,
+              snapNumber(dv, min, step).toDouble(),
+              step,
+            ),
+            valueWidth: 44,
             onChanged: (nv) {
               card.settings[key] = snapNumber(nv, min, step);
               _commitLive();
@@ -1640,7 +1703,7 @@ class _ControlPanelState extends State<ControlPanel> {
       default:
         control = SizedBox(
           width: 220,
-          child: _LwTextBox(
+          child: Md3TextBox(
             initial: '${current ?? ''}',
             placeholder: f['placeholder'] as String?,
             onSubmitted: (v) {
@@ -1651,339 +1714,479 @@ class _ControlPanelState extends State<ControlPanel> {
         );
     }
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(label, style: TextStyle(fontSize: 12, color: _c.ink70)),
-                if (desc != null)
-                  Text(desc,
-                      style: TextStyle(fontSize: 10, color: _c.ink30)),
-              ],
-            ),
-          ),
-          control,
-        ],
-      ),
+    return Md3SettingRow(
+      colors: _c,
+      title: label,
+      subtitle: desc,
+      trailing: control,
     );
   }
 
   // ---------------- 外观 ----------------
 
-  Widget _appearance() {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(28, 4, 28, 24),
-      children: [
-        _group(
-          title: '布局与吸附',
-          icon: Icons.grid_view_outlined,
-          children: [
-            _slider('网格单元大小', _s.gridCell.toDouble(), 72, 180, 4, (v) {
-              _s.gridCell = v.round();
-              _commit();
-            }, suffix: 'px'),
-            _slider('网格间距', _s.gridGap.toDouble(), 0, 32, 2, (v) {
-              _s.gridGap = v.round();
-              _commit();
-            }, suffix: 'px'),
-            _slider('吸附阈值', _s.snapThreshold, 2, 40, 1, (v) {
-              _s.snapThreshold = v;
-              _commit();
-            }, suffix: 'px'),
-            _switch('磁吸对齐', _s.snapEnabled, (v) {
-              _s.snapEnabled = v;
-              _commit();
-            }),
-            _switch('锁定布局（禁止拖动与改尺寸）', _s.locked, (v) {
-              _s.locked = v;
-              _commit();
-            }),
-            _switch('动画效果（拖拽缓动与插件内容切换）', _s.animations, (v) {
-              _s.animations = v;
-              _commit();
-            }),
-            // 侧栏宽度也能在这里调：鼠标拖那条分隔线是主要方式（见
-            // [_sidebarResizer]），但拖到一半想精确还原/微调时，滑块或
-            // 下面的"重置"更省事——两个入口改的是同一个值。
-            _slider('侧栏宽度', _sideW.value, _sideMin, _sideMax, 4, (v) {
-              // 宽度走 [_sideW] 的 notifier（侧栏立刻跟着变），别再 setState：
-              // 下面的 _commit 在松手时还会统一来一次
-              _sideW.value = v;
-              _s.sidebarWidth = v;
-              _commitLive();
-            }, suffix: 'px'),
-            Row(children: [
-              Expanded(
-                child: Text('也可以直接拖动侧栏右侧的分隔线，双击该分隔线可复位。',
-                    style: TextStyle(fontSize: 11, color: _c.ink38)),
-              ),
-              HyperlinkButton(
-                onPressed: () {
-                  _sideW.value = kSidebarWidthDefault;
-                  _s.sidebarWidth = kSidebarWidthDefault;
-                  _commit();
-                },
-                child: const Text('重置', style: TextStyle(fontSize: 12)),
-              ),
-            ]),
-          ],
+  Widget _appearance(double maxWidth) {
+    final anim = _s.animations;
+    final transparentWarn = _s.glassTint < 0.01;
+
+    final materialExtraItems = <Widget>[
+      _sliderRow(
+        '染色程度',
+        _s.glassTint,
+        0,
+        1,
+        0.05,
+        (v) {
+          _s.glassTint = v;
+          _commit();
+        },
+        percent: true,
+        bottom: Md3Expandable(
+          expanded: transparentWarn,
+          animate: anim,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Md3Banner(
+              colors: _c,
+              tone: Md3BannerTone.warning,
+              message: '染色程度为 0% 时卡片底色与壁纸取色不可见，调高染色程度即可显色。',
+            ),
+          ),
         ),
-        _group(
-          title: '卡片材质',
-          icon: Icons.blur_on_outlined,
+      ),
+      _sliderRow('模糊强度', _s.glassBlur, 0, 40, 1, (v) {
+        _s.glassBlur = v;
+        _commit();
+      }, suffix: 'px'),
+      if (_s.material == 'liquid')
+        _sliderRow(
+          '流动方向',
+          _s.liquidFlowAngle,
+          0,
+          360,
+          5,
+          (v) {
+            _s.liquidFlowAngle = v;
+            _commit();
+          },
+          suffix: '°',
+          bottom: Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final dir in const [
+                  (0.0, '→ 右'),
+                  (45.0, '↘ 右下'),
+                  (90.0, '↓ 下'),
+                  (135.0, '↙ 左下'),
+                  (180.0, '← 左'),
+                  (225.0, '↖ 左上'),
+                  (270.0, '↑ 上'),
+                  (315.0, '↗ 右上'),
+                ])
+                  Md3ChoiceChip(
+                    colors: _c,
+                    label: dir.$2,
+                    selected: (_s.liquidFlowAngle - dir.$1).abs() < 2.5,
+                    onTap: () {
+                      _s.liquidFlowAngle = dir.$1;
+                      _commit();
+                    },
+                  ),
+              ],
+            ),
+          ),
+        ),
+      if (_s.material != 'mica')
+        _liveRefreshRow()
+      else
+        Padding(
+          padding: const EdgeInsets.all(14),
+          child: Md3Banner(
+            colors: _c,
+            message: '云母仅跟随桌面壁纸，无需实时刷新；如需动态模糊请切换为毛玻璃。',
+          ),
+        ),
+      Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: 20,
+          vertical: 14,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _materialPicker(),
-            _slider('圆角', _s.cardRadius, 0, 40, 1, (v) {
-              _s.cardRadius = v;
-              _commit();
-            }, suffix: 'px'),
-            if (_s.material != 'opaque') ...[
-              _slider('透明度（染色越少越透）', 1 - _s.glassTint, 0, 1, 0.05, (v) {
-                _s.glassTint = 1 - v;
-                _commit();
-              }, percent: true),
-              // 透明度 100% = 染色 0 = 色板 alpha 0：此时"卡片底色"整组
-              // （含莫奈取色）都不可能有可见效果。以前没有提示，用户会以为
-              // 那两组的开关坏了。
-              if (_s.material == 'acrylic' && _s.glassTint < 0.1)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Text(
-                      '染色到 0 时卡片完全透明：下面「卡片底色」那一组'
-                      '（含莫奈取色）都不会有可见效果。想看到底色，'
-                      '把这个「透明度」往回调一些。',
-                      style: TextStyle(
-                          fontSize: 10, color: _c.accent, height: 1.5)),
-                ),
-              _slider('模糊强度', _s.glassBlur, 0, 40, 1, (v) {
-                _s.glassBlur = v;
-                _commit();
-              }, suffix: 'px'),
-              // 云母是静态材质，刷新率对它没有意义，别摆出来误导人
-              if (_s.material != 'mica')
-                _liveRefreshRow()
-              else
-                Padding(
-                  padding: EdgeInsets.only(bottom: 6),
-                  child: Text(
-                      '云母只跟壁纸走，不跟随身后的窗口变化，所以不需要刷新，也没有那份开销。'
-                      '想要跟随窗口的实时模糊请选毛玻璃。',
-                      style: TextStyle(
-                          fontSize: 10.5, color: _c.ink24, height: 1.5)),
-                ),
-              const SizedBox(height: 6),
-              Row(children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
                 ValueListenableBuilder<String>(
                   valueListenable: Wallpaper.source,
-                  builder: (context, src, _) => Text('来源：$src',
-                      style: TextStyle(
-                          fontSize: 10, color: _c.ink30)),
+                  builder: (context, src, _) => _miniTag('壁纸来源：$src'),
                 ),
-                if (_s.liveRefreshMs > 0) ...[
-                  const SizedBox(width: 12),
+                if (_s.liveRefreshMs > 0)
                   ValueListenableBuilder<int>(
                     valueListenable: Wallpaper.lastFrameMs,
                     builder: (context, ms, _) {
                       final target = _s.liveRefreshMs;
                       final ok = ms <= target;
-                      return Text(
-                          '实测 $ms ms/帧'
-                          '${ok ? "" : "（达不到目标 $target ms，已自动降速）"}',
-                          style: TextStyle(
-                              fontSize: 10,
-                              color: ok
-                                  ? Color(0xFF7CE38B)
-                                  : Color(0xFFFF9E7D)));
+                      return _miniTag(
+                        '帧耗时 $ms ms${ok ? "" : "（已自动降频）"}',
+                        highlighted: ok,
+                      );
                     },
                   ),
-                ],
-              ]),
-              const SizedBox(height: 6),
-              Text('毛玻璃取的是桌面窗口的实际像素，所以动态壁纸'
-                  '（Wallpaper Engine 等）也能被模糊；但要让它跟着动，'
-                  '需要把下面的刷新间隔调成非「静态」。',
-                  style: TextStyle(fontSize: 10, color: _c.ink30)),
-            ],
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '毛玻璃支持实时模糊动态壁纸，需将刷新频率设为非「静态」。',
+              style: TextStyle(
+                fontSize: 12,
+                color: _c.onSurfaceVariant,
+              ),
+            ),
           ],
         ),
-        _group(
-          title: '卡片底色',
-          icon: Icons.color_lens_outlined,
-          children: [
-            // 同一件事在"用"的这一侧再说一次：用户点开关没反应时，
-            // 目光就在这里，提示放在这里才救得了
-            if (_s.material == 'acrylic' && _s.glassTint < 0.1)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: Text(
-                    '当前「透明度」是 100%（染色 0），卡片完全透明，'
-                    '这一组设置（含莫奈取色）都不会显示出来——'
-                    '先去上面「卡片材质」里把透明度调低一点。',
-                    style: TextStyle(
-                        fontSize: 10, color: _c.accent, height: 1.5)),
-              ),
-            _switch('从壁纸取色（莫奈取色）', _s.autoColorFromWallpaper, (v) {
-              _s.autoColorFromWallpaper = v;
-              _commit();
-            }),
-            Text(
-              '开着的时候下面选的颜色不生效，改成实时从当前壁纸算一个代表色——'
-              '算法跟 Android 12 的动态取色（Material You）同源，换壁纸卡片'
-              '底色跟着换。关掉立刻退回你手选的颜色，设置不会丢。',
-              style: TextStyle(fontSize: 10, color: _c.ink30, height: 1.5),
-            ),
-            // 取色结果：算法给的是一个方案（primary/secondary/tertiary/…），
-            // 摆出来让用户挑，而不是我们替他定一个。
-            if (_s.autoColorFromWallpaper)
-              ValueListenableBuilder<List<Color>>(
-                valueListenable: Wallpaper.palette,
-                builder: (context, colors, _) {
-                  if (colors.isEmpty) {
-                    return Padding(
-                      padding: const EdgeInsets.only(top: 8, bottom: 4),
-                      child: Text('取色结果还没出来（要先抓壁纸、模糊，再算色）',
-                          style:
-                              TextStyle(fontSize: 10, color: _c.ink30)),
-                    );
-                  }
-                  return Padding(
-                    padding: const EdgeInsets.only(top: 10, bottom: 4),
-                    child: Row(children: [
-                      Text('取色结果',
-                          style: TextStyle(fontSize: 10.5, color: _c.ink54)),
-                      const SizedBox(width: 10),
-                      for (var i = 0; i < colors.length; i++)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: GestureDetector(
-                            onTap: () {
-                              _s.paletteIndex = i;
-                              _commit();
-                            },
-                            child: Container(
-                              width: 26,
-                              height: 26,
-                              decoration: BoxDecoration(
-                                color: colors[i],
-                                borderRadius: BorderRadius.circular(8),
-                                border: Border.all(
-                                  color: _s.paletteIndex == i
-                                      ? _c.accent
-                                      : _c.cardBorder,
-                                  width: _s.paletteIndex == i ? 2 : 1,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ]),
-                  );
-                },
-              ),
-            const SizedBox(height: 4),
-            _switch('文字颜色也用取色（莫奈取色）', _s.autoForegroundFromWallpaper, (v) {
-              _s.autoForegroundFromWallpaper = v;
-              _commit();
-            }),
-            Text(
-              '默认文字颜色只有"深底白字/浅底黑字"两档；开着这个之后文字颜色'
-              '也从壁纸算，会带一点点色相而不是纯黑白，算法保证跟卡片底色的'
-              '对比度够读——跟上面那个开关各自独立，可以只开一个。',
-              style: TextStyle(fontSize: 10, color: _c.ink30, height: 1.5),
-            ),
-            const SizedBox(height: 10),
-            IgnorePointer(
-              ignoring: _s.autoColorFromWallpaper,
-              child: AnimatedOpacity(
-                opacity: _s.autoColorFromWallpaper ? 0.35 : 1.0,
-                duration: const Duration(milliseconds: 150),
-                curve: Curves.easeOutCubic,
-                child: Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
+      ),
+    ];
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(32, 4, 32, 32),
+      children: [
+        _centeredSlot(
+          maxWidth,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Md3Entrance(
+                index: 0,
+                animate: anim,
+                child: Md3Section(
+                  colors: _c,
+                  title: '主题',
+                  icon: Icons.light_mode_outlined,
                   children: [
-                    for (final c in const [
-                      0xFF2A2A2E, 0xFF1C1C20, 0xFF23303A, 0xFF2E2436,
-                      0xFF203029, 0xFF3A2A2A, 0xFFF2F2F5,
-                    ])
-                      GestureDetector(
-                        onTap: () {
-                          _s.cardColor = c;
-                          _commit();
-                        },
-                        child: Container(
-                          width: 34,
-                          height: 34,
-                          decoration: BoxDecoration(
-                            color: Color(c),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: _s.cardColor == c
-                                  ? _c.accent
-                                  : _c.cardBorder,
-                              width: _s.cardColor == c ? 2 : 1,
+                    Padding(
+                      padding: const EdgeInsets.all(18),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _themePicker(),
+                          const SizedBox(height: 10),
+                          Text(
+                            '控制设置窗口明暗，卡片文字将根据背景亮度自动适配对比度。',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: _c.onSurfaceVariant,
                             ),
                           ),
-                          child: _s.cardColor == c
-                              ? Icon(Icons.check,
-                                  size: 16,
-                                  color: Color(c).computeLuminance() > 0.5
-                                      ? Color(0x8A000000)
-                                      : _c.ink70)
-                              : null,
-                        ),
+                        ],
                       ),
-                    _customColorSwatch(),
+                    ),
                   ],
                 ),
               ),
-            ),
-            const SizedBox(height: 6),
-            // 反馈 Fb0039：莫奈开着时这一整排是禁用的（点上去没反应），
-            // 但页面上什么都不说，看起来就像取色器"冻住了"。把话说清楚。
-            Text(
-              _s.autoColorFromWallpaper
-                  ? '莫奈取色开着的时候，底色由壁纸算出来，下面这些色块和'
-                      '"自定义"都不生效——想自己定底色，先关掉上面那个开关。'
-                  : '点击预设色块切换；点"自定义"打开取色器，支持色轮/滑块/Hex 输入。',
-              style: TextStyle(fontSize: 10, color: _c.ink30, height: 1.5),
-            ),
-          ],
-        ),
-        _group(
-          title: '主题',
-          icon: Icons.light_mode_outlined,
-          children: [
-            _themePicker(),
-            Text(
-                '玻璃卡片的文字颜色会跟着底子明暗自动翻转，保证可读性。'
-                '自动 = 跟随系统深浅色，亮壁纸/亮主题用深字、暗壁纸用浅字。',
-                style: TextStyle(fontSize: 10, color: _c.ink24, height: 1.5)),
-          ],
-        ),
-        Padding(
-          padding: const EdgeInsets.only(top: 2),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '磁贴常驻在所有窗口之下，只有露出桌面时才看得见。',
-                style: TextStyle(fontSize: 11, color: _c.ink30, height: 1.5),
+              Md3Entrance(
+                index: 1,
+                animate: anim,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 24),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(6, 0, 6, 10),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.blur_on_outlined,
+                              size: 16,
+                              color: _c.primary,
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              '卡片材质',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: 0.15,
+                                color: _c.primary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Container(
+                        decoration: BoxDecoration(
+                          color: _c.surfaceContainer,
+                          borderRadius: Md3Section.radiusFor(0, 2),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: Padding(
+                          padding: const EdgeInsets.all(18),
+                          child: _materialPicker(),
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Container(
+                        decoration: BoxDecoration(
+                          color: _c.surfaceContainer,
+                          borderRadius: BorderRadius.circular(kMd3InnerRadius),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: _sliderRow('圆角', _s.cardRadius, 0, 40, 1, (v) {
+                          _s.cardRadius = v;
+                          _commit();
+                        }, suffix: 'px'),
+                      ),
+                      for (var i = 0; i < materialExtraItems.length; i++) ...[
+                        const SizedBox(height: 3),
+                        Container(
+                          decoration: BoxDecoration(
+                            color: _c.surfaceContainer,
+                            borderRadius: i == materialExtraItems.length - 1
+                                ? Md3Section.radiusFor(1, 2)
+                                : BorderRadius.circular(kMd3InnerRadius),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: materialExtraItems[i],
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
               ),
-              const SizedBox(height: 10),
-              Text('用户数据目录',
-                  style: TextStyle(fontSize: 11, color: _c.ink38)),
-              const SizedBox(height: 6),
-              _pathLine(widget.store.dir),
-              const SizedBox(height: 6),
-              Text(
-                '就在程序目录里，整个文件夹拷走即完整迁移。',
-                style: TextStyle(fontSize: 11, color: _c.ink30, height: 1.5),
+              Md3Entrance(
+                index: 2,
+                animate: anim,
+                child: Md3Section(
+                  colors: _c,
+                  title: '卡片底色',
+                  icon: Icons.color_lens_outlined,
+                  children: [
+                    Md3SettingRow(
+                      colors: _c,
+                      title: '跟随壁纸取色',
+                      subtitle: '开启后自动提取壁纸主题色作为卡片底色，关闭后恢复下方手动配色。',
+                      trailing: Md3Switch(
+                        colors: _c,
+                        value: _s.autoColorFromWallpaper,
+                        onChanged: (v) {
+                          _s.autoColorFromWallpaper = v;
+                          _commit();
+                        },
+                      ),
+                      bottom: Md3Expandable(
+                        expanded: _s.autoColorFromWallpaper || transparentWarn,
+                        animate: anim,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Md3Expandable(
+                              expanded: transparentWarn,
+                              animate: anim,
+                              child: Padding(
+                                padding: const EdgeInsets.only(bottom: 10),
+                                child: Md3Banner(
+                                  colors: _c,
+                                  tone: Md3BannerTone.warning,
+                                  message:
+                                      '当前染色程度为 0%，底色设置不可见；请先在「卡片材质」中调高染色程度。',
+                                ),
+                              ),
+                            ),
+                            Md3Expandable(
+                              expanded: _s.autoColorFromWallpaper,
+                              animate: anim,
+                              child: _paletteStrip(),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    Md3SettingRow(
+                      colors: _c,
+                      title: '文字跟随壁纸取色',
+                      subtitle: '为文字叠加柔和的壁纸色相并保持可读对比度，可与底色取色独立开启。',
+                      trailing: Md3Switch(
+                        colors: _c,
+                        value: _s.autoForegroundFromWallpaper,
+                        onChanged: (v) {
+                          _s.autoForegroundFromWallpaper = v;
+                          _commit();
+                        },
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '预设底色与自定义',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                              color: _c.onSurface,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          IgnorePointer(
+                            ignoring: _s.autoColorFromWallpaper,
+                            child: AnimatedOpacity(
+                              opacity: _s.autoColorFromWallpaper ? 0.35 : 1.0,
+                              duration: anim ? kMd3Fast : Duration.zero,
+                              curve: kMd3Curve,
+                              child: Wrap(
+                                spacing: 12,
+                                runSpacing: 12,
+                                children: [
+                                  for (final c in const [
+                                    0xFF2A2A2E,
+                                    0xFF1C1C20,
+                                    0xFF23303A,
+                                    0xFF2E2436,
+                                    0xFF203029,
+                                    0xFF3A2A2A,
+                                    0xFFF2F2F5,
+                                  ])
+                                    _presetColorSwatch(c),
+                                  _customColorSwatch(),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            _s.autoColorFromWallpaper
+                                ? '已开启跟随壁纸取色，手动配色暂不生效。'
+                                : '选择预设底色，或点击取色按钮自定义颜色。',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: _c.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Md3Entrance(
+                index: 3,
+                animate: anim,
+                child: Md3Section(
+                  colors: _c,
+                  title: '布局与对齐',
+                  icon: Icons.grid_view_outlined,
+                  children: [
+                    _sliderRow('网格尺寸', _s.gridCell.toDouble(), 72, 180, 4, (v) {
+                      _s.gridCell = v.round();
+                      _commit();
+                    }, suffix: 'px'),
+                    _sliderRow('网格间距', _s.gridGap.toDouble(), 0, 32, 2, (v) {
+                      _s.gridGap = v.round();
+                      _commit();
+                    }, suffix: 'px'),
+                    _sliderRow('吸附距离', _s.snapThreshold, 2, 40, 1, (v) {
+                      _s.snapThreshold = v;
+                      _commit();
+                    }, suffix: 'px'),
+                    _switchRow('磁吸对齐', _s.snapEnabled, (v) {
+                      _s.snapEnabled = v;
+                      _commit();
+                    }),
+                    _switchRow(
+                      '自动避开桌面图标',
+                      _s.avoidDesktopIcons,
+                      (v) {
+                        _s.avoidDesktopIcons = v;
+                        _commit();
+                      },
+                      subtitle: '新增或拖动组件时自动避让 Windows 桌面图标，避免遮挡',
+                    ),
+                    _switchRow(
+                      '对齐 Windows 桌面网格',
+                      _s.alignDesktopGrid,
+                      (v) {
+                        _s.alignDesktopGrid = v;
+                        _commit();
+                      },
+                      subtitle: '拖动与放置组件时自动贴齐系统桌面图标网格',
+                    ),
+                    _switchRow('锁定布局（禁止拖动与缩放）', _s.locked, (v) {
+                      _s.locked = v;
+                      _commit();
+                    }),
+                    _switchRow('界面动画', _s.animations, (v) {
+                      _s.animations = v;
+                      _commit();
+                    }),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _sliderRow('侧栏宽度', _sideW.value, _sideMin, _sideMax, 4,
+                            (v) {
+                          _sideW.value = v;
+                          _s.sidebarWidth = v;
+                          _commitLive();
+                        }, suffix: 'px'),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  '也可拖动侧栏分隔线调整，双击恢复默认。',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: _c.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                              Md3PillButton(
+                                colors: _c,
+                                label: '重置',
+                                variant: Md3PillVariant.tonal,
+                                onPressed: _resetSideWidth,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              Md3Entrance(
+                index: 4,
+                animate: anim,
+                child: Md3Section(
+                  colors: _c,
+                  title: '桌面与数据目录',
+                  icon: Icons.folder_outlined,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '组件固定于桌面底层，显示桌面时可见。数据保存在程序目录内，复制该文件夹即可迁移配置。',
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 1.5,
+                              color: _c.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Md3PathBox(colors: _c, path: widget.store.dir),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -1992,102 +2195,221 @@ class _ControlPanelState extends State<ControlPanel> {
     );
   }
 
-  Widget _themePicker() {
-    const options = [
-      ('auto', '自动'),
-      ('light', '浅色'),
-      ('dark', '深色'),
-    ];
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Row(children: [
-        for (final m in options)
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: GestureDetector(
-              onTap: () {
-                _s.theme = m.$1;
-                _commit();
-              },
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 160),
-                curve: Curves.easeOutCubic,
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                decoration: BoxDecoration(
-                  color: _s.theme == m.$1
-                      ? _c.accentBg
-                      : _c.chipBg,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
-                    color: _s.theme == m.$1
-                        ? _c.accentBorder
-                        : _c.chipBg,
-                  ),
-                ),
-                child: Text(m.$2,
-                    style: TextStyle(
-                        fontSize: 11.5,
-                        color: _s.theme == m.$1 ? _c.accentSoft : _c.ink54)),
-              ),
+  Widget _paletteStrip() {
+    return AnimatedBuilder(
+      animation: Listenable.merge([Wallpaper.themeSets, Wallpaper.palette]),
+      builder: (context, _) {
+        final sets = Wallpaper.themeSets.value;
+        final fallback = Wallpaper.palette.value;
+        final count = sets.isNotEmpty ? sets.length : fallback.length;
+        if (count == 0) {
+          return Text(
+            '正在提取壁纸配色…',
+            style: TextStyle(fontSize: 12, color: _c.onSurfaceVariant),
+          );
+        }
+        return Row(
+          children: [
+            Text(
+              '推荐套色',
+              style: TextStyle(fontSize: 12, color: _c.onSurfaceVariant),
             ),
-          ),
-      ]),
+            const SizedBox(width: 12),
+            for (var i = 0; i < count; i++)
+              Builder(builder: (context) {
+                final set = i < sets.length ? sets[i] : null;
+                final surface = set?.surfaceTint ?? fallback[i];
+                final accent = set?.accent ?? surface;
+                final label = set != null
+                    ? '${set.label}（底色 + 强调色）'
+                    : (i < MonetPalette.labels.length
+                        ? MonetPalette.labels[i]
+                        : '套色 ${i + 1}');
+                final selected = _s.paletteIndex == i;
+                return Padding(
+                  padding: const EdgeInsets.only(right: 10),
+                  child: Tooltip(
+                    message: label,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: GestureDetector(
+                        onTap: () {
+                          _s.paletteIndex = i;
+                          _commit();
+                        },
+                        child: AnimatedScale(
+                          scale: selected ? 1.12 : 1.0,
+                          duration: _s.animations ? kMd3Fast : Duration.zero,
+                          curve: kMd3SpringCurve,
+                          child: AnimatedContainer(
+                            duration: _s.animations ? kMd3Fast : Duration.zero,
+                            width: 30,
+                            height: 30,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              gradient: LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                stops: const [0.5, 0.5],
+                                colors: [surface, accent],
+                              ),
+                              border: Border.all(
+                                color: selected ? _c.primary : _c.outlineVariant,
+                                width: selected ? 2.5 : 1,
+                              ),
+                            ),
+                            child: AnimatedSwitcher(
+                              duration: _s.animations ? kMd3Fast : Duration.zero,
+                              transitionBuilder: (child, anim) => ScaleTransition(
+                                scale: anim,
+                                child: FadeTransition(opacity: anim, child: child),
+                              ),
+                              child: selected
+                                  ? Icon(
+                                      Icons.check_rounded,
+                                      key: const ValueKey('checked'),
+                                      size: 15,
+                                      color: surface.computeLuminance() > 0.5
+                                          ? const Color(0xBB000000)
+                                          : Colors.white,
+                                    )
+                                  : const SizedBox.shrink(
+                                      key: ValueKey('unchecked'),
+                                    ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }),
+          ],
+        );
+      },
     );
   }
 
-  Widget _materialPicker() {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('材质', style: TextStyle(fontSize: 12, color: _c.ink70)),
-          const SizedBox(height: 8),
-          Row(children: [
-            for (final m in const [
-              ('opaque', '不透明'),
-              ('acrylic', '毛玻璃'),
-              ('mica', '云母'),
-            ])
-              Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: GestureDetector(
-                  onTap: () {
-                    _s.material = m.$1;
-                    _commit();
-                  },
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 160),
-                    curve: Curves.easeOutCubic,
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: _s.material == m.$1
-                          ? _c.accentBg
-                          : _c.chipBg,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: _s.material == m.$1
-                            ? _c.accentBorder
-                            : _c.chipBg,
-                      ),
-                    ),
-                    child: Text(m.$2,
-                        style: TextStyle(
-                            fontSize: 11.5,
-                            color: _s.material == m.$1
-                                ? _c.accentSoft
-                                : _c.ink54)),
-                  ),
-                ),
+  Widget _presetColorSwatch(int c) {
+    final selected = _s.cardColor == c;
+    final dur = _s.animations ? kMd3Fast : Duration.zero;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: () {
+          _s.cardColor = c;
+          _commit();
+        },
+        child: AnimatedScale(
+          scale: selected ? 1.1 : 1.0,
+          duration: dur,
+          curve: kMd3SpringCurve,
+          child: AnimatedContainer(
+            duration: dur,
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              color: Color(c),
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: selected ? _c.primary : _c.outlineVariant,
+                width: selected ? 2.5 : 1,
               ),
-          ]),
-        ],
+            ),
+            child: AnimatedSwitcher(
+              duration: dur,
+              transitionBuilder: (child, anim) => ScaleTransition(
+                scale: anim,
+                child: FadeTransition(opacity: anim, child: child),
+              ),
+              child: selected
+                  ? Icon(
+                      Icons.check_rounded,
+                      key: const ValueKey('checked'),
+                      size: 18,
+                      color: Color(c).computeLuminance() > 0.5
+                          ? const Color(0x99000000)
+                          : Colors.white,
+                    )
+                  : const SizedBox.shrink(key: ValueKey('unchecked')),
+            ),
+          ),
+        ),
       ),
     );
   }
 
-  /// 动态壁纸的刷新频率。静态壁纸不需要刷新，所以默认关。
+  Widget _themePicker() {
+    const options = [
+      ('auto', '跟随系统', '匹配 Windows 主题', Icons.brightness_auto_outlined),
+      ('light', '浅色', '明亮通透界面', Icons.light_mode_outlined),
+      ('dark', '深色', '柔和护眼暗底', Icons.dark_mode_outlined),
+    ];
+    return Row(
+      children: [
+        for (var i = 0; i < options.length; i++) ...[
+          if (i > 0) const SizedBox(width: 12),
+          Expanded(
+            child: Md3ChoiceCard(
+              colors: _c,
+              icon: options[i].$4,
+              title: options[i].$2,
+              subtitle: options[i].$3,
+              selected: _s.theme == options[i].$1,
+              onTap: () {
+                _s.theme = options[i].$1;
+                _commit();
+              },
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _materialPicker() {
+    const options = [
+      ('acrylic', '毛玻璃', '实时采样桌面背景模糊', Icons.blur_on_rounded, null),
+      ('liquid', '液态玻璃', '光学边缘折射与内部流动', Icons.water_drop_outlined, '高算力占用'),
+      ('mica', '云母', '轻量壁纸纹理，静态省电', Icons.layers_outlined, null),
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '材质类型',
+          style: TextStyle(
+            fontSize: 14,
+            fontWeight: FontWeight.w500,
+            color: _c.onSurface,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            for (var i = 0; i < options.length; i++) ...[
+              if (i > 0) const SizedBox(width: 12),
+              Expanded(
+                child: Md3ChoiceCard(
+                  colors: _c,
+                  icon: options[i].$4,
+                  title: options[i].$2,
+                  subtitle: options[i].$3,
+                  tag: options[i].$5,
+                  selected: _s.material == options[i].$1,
+                  onTap: () {
+                    _s.material = options[i].$1;
+                    _commit();
+                  },
+                ),
+              ),
+            ],
+          ],
+        ),
+      ],
+    );
+  }
+
   Widget _liveRefreshRow() {
     const options = [
       (0, '静态'),
@@ -2097,95 +2419,83 @@ class _ControlPanelState extends State<ControlPanel> {
       (33, '30 fps'),
       (16, '60 fps'),
     ];
-    // 内容区左侧被导航窗格占了，宽度有限：标签一行、选项 Wrap 自动换行
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+    return Md3SettingRow(
+      colors: _c,
+      title: '动态壁纸刷新',
+      subtitle: '静态壁纸建议保持「静态」以节省资源',
+      trailing: Wrap(
+        spacing: 6,
+        runSpacing: 6,
         children: [
-          Text('动态壁纸刷新',
-              style: TextStyle(fontSize: 12, color: _c.ink70)),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              for (final o in options)
-                GestureDetector(
-                  onTap: () {
-                    _s.liveRefreshMs = o.$1;
-                    _commit();
-                  },
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    decoration: BoxDecoration(
-                      color: _s.liveRefreshMs == o.$1
-                          ? _c.accentBg
-                          : _c.chipBg,
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(o.$2,
-                        style: TextStyle(
-                            fontSize: 11,
-                            color: _s.liveRefreshMs == o.$1
-                                ? _c.accentSoft
-                                : _c.ink54)),
-                  ),
-                ),
-            ],
-          ),
+          for (final o in options)
+            Md3ChoiceChip(
+              colors: _c,
+              label: o.$2,
+              selected: _s.liveRefreshMs == o.$1,
+              onTap: () {
+                _s.liveRefreshMs = o.$1;
+                _commit();
+              },
+            ),
         ],
       ),
     );
   }
 
-  // ---------------- 卡片自定义底色 ----------------
+  // ---------------- 自定义底色 ----------------
 
-  /// 自定义卡片底色按钮（紧跟 7 个预设色块）：
-  ///   - 当前底色不在预设里时，高亮显示当前颜色
-  ///   - 显示一个调色板小图标暗示可点击
-  ///   - 点击打开 fluent_ui ColorPicker 对话框
   Widget _customColorSwatch() {
     final current = Color(_s.cardColor);
-    final inPreset = const <int>[
-      0xFF2A2A2E, 0xFF1C1C20, 0xFF23303A, 0xFF2E2436,
-      0xFF203029, 0xFF3A2A2A, 0xFFF2F2F5,
-    ].contains(_s.cardColor);
-    final glyphColor =
-        current.computeLuminance() > 0.5 ? Color(0xB3000000) : _c.ink70;
-    return GestureDetector(
-      onTap: _openColorPicker,
-      child: Tooltip(
-        message: inPreset ? '自定义卡片底色' : '当前是自定义色，点击调整',
-        child: Container(
-          width: 34,
-          height: 34,
-          decoration: BoxDecoration(
-            color: current,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: inPreset ? _c.cardBorder : _c.accent,
-              width: inPreset ? 1 : 2,
+    const presets = <int>[
+      0xFF2A2A2E,
+      0xFF1C1C20,
+      0xFF23303A,
+      0xFF2E2436,
+      0xFF203029,
+      0xFF3A2A2A,
+      0xFFF2F2F5,
+    ];
+    final inPreset = presets.contains(_s.cardColor);
+    final glyphColor = current.computeLuminance() > 0.5
+        ? const Color(0xB3000000)
+        : _c.onSurface;
+    final dur = _s.animations ? kMd3Fast : Duration.zero;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: _openColorPicker,
+        child: Tooltip(
+          message: inPreset ? '自定义底色' : '自定义底色（点击调整）',
+          child: AnimatedScale(
+            scale: inPreset ? 1.0 : 1.1,
+            duration: dur,
+            curve: kMd3SpringCurve,
+            child: AnimatedContainer(
+              duration: dur,
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: current,
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: inPreset ? _c.outlineVariant : _c.primary,
+                  width: inPreset ? 1 : 2.5,
+                ),
+              ),
+              child: Icon(Icons.colorize_rounded, size: 17, color: glyphColor),
             ),
           ),
-          child: Icon(Icons.colorize, size: 16, color: glyphColor),
         ),
       ),
     );
   }
 
-  /// 弹出 fluent_ui ColorPicker 对话框。
-  ///
-  /// 对话框内用本地草稿 _pickedColor 暂存用户选择，点"应用"时才写回 settings。
-  /// 这样避免每滑一下都触发全局去抖、磁贴闪烁。
   Future<void> _openColorPicker() async {
     setState(() => _pickedColor = Color(_s.cardColor));
     final result = await showDialog<bool>(
       context: context,
       builder: (_) => _buildColorDialog(),
     );
-    // 无论取消还是应用，结束对话框就清掉草稿（apply 已经写回 _s.cardColor）
     if (mounted) setState(() => _pickedColor = null);
     if (result == true && mounted) _commit();
   }
@@ -2196,13 +2506,17 @@ class _ControlPanelState extends State<ControlPanel> {
         final draft = _pickedColor ?? Color(_s.cardColor);
         return ContentDialog(
           constraints: const BoxConstraints(maxWidth: 520),
-          title: Text('自定义卡片底色',
-              style: TextStyle(fontSize: 16, color: _c.ink, fontWeight: FontWeight.w600)),
+          title: Text(
+            '自定义卡片底色',
+            style: TextStyle(
+              fontSize: 16,
+              color: _c.onSurface,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
           content: Padding(
             padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
             child: ColorPicker(
-              // ColorPicker 不接收 brightness，自己画在浅色面板上；
-              // 用 ValueKey 强制它在面板深浅色切换时重建。
               key: ValueKey('picker:${_c.light}'),
               color: draft,
               onChanged: (c) {
@@ -2221,11 +2535,11 @@ class _ControlPanelState extends State<ControlPanel> {
           ),
           actions: [
             Button(
-              child: Text('取消'),
+              child: const Text('取消'),
               onPressed: () => Navigator.pop(context, false),
             ),
             FilledButton(
-              child: Text('应用'),
+              child: const Text('应用'),
               onPressed: () {
                 final finalColor = _pickedColor ?? draft;
                 _s.cardColor = finalColor.toARGB32();
@@ -2238,111 +2552,291 @@ class _ControlPanelState extends State<ControlPanel> {
     );
   }
 
+  // ---------------- 其他 ----------------
 
-  // ---------------- 关于 ----------------
-
-
-  Widget _other() {
+  Widget _other(double maxWidth) {
+    final anim = _s.animations;
     return ListView(
-      padding: const EdgeInsets.fromLTRB(28, 8, 28, 24),
+      padding: const EdgeInsets.fromLTRB(32, 4, 32, 32),
       children: [
-        _group(title: '启动', icon: Icons.power_settings_new_outlined, children: [
-          if (_autoStart == null)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Text('读取中…',
-                  style: TextStyle(fontSize: 12, color: _c.ink38)),
-            )
-          else
-            _switch('开机时自动启动 Glance', _autoStart!, _toggleAutoStart),
-          Text(
-            '登记在当前用户的启动项里，不需要管理员权限。\n'
-            '便携版整个文件夹搬走后，下次打开设置会自动把路径修正过来。',
-            style: TextStyle(fontSize: 11, color: _c.ink38, height: 1.5),
-          ),
-        ]),
-        _group(title: '日志', icon: Icons.description_outlined, children: [
-          _switch('记录运行日志', _s.logEnabled, (v) {
-            _s.logEnabled = v;
-            // 立刻生效，不用重启 —— 开关就是给"现在就想看"准备的。
-            Log.setEnabled(v);
-            _commit();
-          }),
-          const SizedBox(height: 6),
-          Text(
-            '默认关闭。打开后运行日志按天分文件写到下面这个目录，保留最近 7 天。\n'
-            '反馈问题时把最近那几个 .log 一并发来，能省掉大量来回确认。\n'
-            '崩溃上报不受这个开关影响。',
-            style: TextStyle(fontSize: 11, color: _c.ink38, height: 1.5),
-          ),
-          const SizedBox(height: 10),
-          _pathLine(AppPaths.logsDir),
-          const SizedBox(height: 10),
-          Button(
-            onPressed: () => NativeBridge.openLogDir(AppPaths.logsDir),
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              Icon(Icons.folder_open_outlined, size: 14, color: _c.ink70),
-              const SizedBox(width: 6),
-              Text('打开日志目录', style: TextStyle(fontSize: 12)),
-            ]),
-          ),
-        ]),
-        _group(title: '布局备份', icon: Icons.backup_outlined, children: [
-          Text(
-            '备份包含卡片布局和外观设置，不含插件缓存，只有几 KB。\n'
-            '换电脑或重装前导出一份，装好之后导入即可恢复原样。',
-            style: TextStyle(fontSize: 11, color: _c.ink38, height: 1.5),
-          ),
-          const SizedBox(height: 12),
-          Row(children: [
-            Button(
-              onPressed: _exportBackup,
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Icon(Icons.file_upload_outlined, size: 14, color: _c.ink70),
-                const SizedBox(width: 6),
-                Text('导出备份', style: TextStyle(fontSize: 12)),
-              ]),
-            ),
-            const SizedBox(width: 10),
-            Button(
-              onPressed: _importBackup,
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Icon(Icons.file_download_outlined, size: 14, color: _c.ink70),
-                const SizedBox(width: 6),
-                Text('导入备份', style: TextStyle(fontSize: 12)),
-              ]),
-            ),
-          ]),
-          if (_backupHint != null) ...[
-            const SizedBox(height: 10),
-            Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Icon(
-                _backupFailed
-                    ? Icons.error_outline
-                    : Icons.check_circle_outline,
-                size: 14,
-                color: _backupFailed ? const Color(0xFFE81123) : _c.accentIcon,
+        _centeredSlot(
+          maxWidth,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Md3Entrance(
+                index: 0,
+                animate: anim,
+                child: _panelSchemeSection(),
               ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(_backupHint!,
-                    style: TextStyle(
-                        fontSize: 11,
-                        height: 1.5,
-                        color: _backupFailed
-                            ? const Color(0xFFE81123)
-                            : _c.ink54)),
+              Md3Entrance(
+                index: 1,
+                animate: anim,
+                child: Md3Section(
+                  colors: _c,
+                  title: '启动',
+                  icon: Icons.power_settings_new_rounded,
+                  children: [
+                    Md3SettingRow(
+                      colors: _c,
+                      icon: Icons.rocket_launch_outlined,
+                      title: '开机自动启动',
+                      subtitle: '仅对当前用户生效，无需管理员权限；移动便携版目录后会自动更新路径。',
+                      trailing: _autoStart == null
+                          ? Text(
+                              '正在读取状态…',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: _c.onSurfaceVariant,
+                              ),
+                            )
+                          : Md3Switch(
+                              colors: _c,
+                              value: _autoStart!,
+                              onChanged: _toggleAutoStart,
+                            ),
+                    ),
+                    Md3SettingRow(
+                      colors: _c,
+                      icon: Icons.auto_awesome_outlined,
+                      title: '首次使用引导',
+                      subtitle: '重新打开初始化向导，快速配置材质、莫奈配色与常用桌面小组件。',
+                      trailing: Md3PillButton(
+                        colors: _c,
+                        icon: Icons.play_arrow_rounded,
+                        label: '重新体验',
+                        variant: Md3PillVariant.tonal,
+                        onPressed: () => panelOobeRequest.value = true,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ]),
-          ],
-        ]),
+              Md3Entrance(
+                index: 2,
+                animate: anim,
+                child: Md3Section(
+                  colors: _c,
+                  title: '日志',
+                  icon: Icons.description_outlined,
+                  children: [
+                    Md3SettingRow(
+                      colors: _c,
+                      icon: Icons.receipt_long_outlined,
+                      title: '启用运行日志',
+                      subtitle: '按天保存最近 7 天的运行日志，便于排查问题；不影响崩溃上报。',
+                      trailing: Md3Switch(
+                        colors: _c,
+                        value: _s.logEnabled,
+                        onChanged: (v) {
+                          _s.logEnabled = v;
+                          Log.setEnabled(v);
+                          _commit();
+                        },
+                      ),
+                      bottom: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Md3PathBox(colors: _c, path: AppPaths.logsDir),
+                          const SizedBox(height: 12),
+                          Md3PillButton(
+                            colors: _c,
+                            icon: Icons.folder_open_outlined,
+                            label: '打开日志目录',
+                            variant: Md3PillVariant.tonal,
+                            onPressed: () =>
+                                NativeBridge.openLogDir(AppPaths.logsDir),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Md3Entrance(
+                index: 3,
+                animate: anim,
+                child: Md3Section(
+                  colors: _c,
+                  title: '配置备份',
+                  icon: Icons.backup_outlined,
+                  children: [
+                    Md3SettingRow(
+                      colors: _c,
+                      icon: Icons.save_alt_rounded,
+                      title: '导出与恢复',
+                      subtitle: '包含组件布局与外观设置，不含缓存数据，可用于跨设备迁移或重装恢复。',
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Md3PillButton(
+                            colors: _c,
+                            icon: Icons.file_upload_outlined,
+                            label: '导出备份',
+                            variant: Md3PillVariant.tonal,
+                            onPressed: _exportBackup,
+                          ),
+                          const SizedBox(width: 8),
+                          Md3PillButton(
+                            colors: _c,
+                            icon: Icons.file_download_outlined,
+                            label: '导入备份',
+                            variant: Md3PillVariant.filled,
+                            onPressed: _importBackup,
+                          ),
+                        ],
+                      ),
+                      bottom: Md3Expandable(
+                        expanded: _backupHint != null,
+                        animate: anim,
+                        child: _backupHint == null
+                            ? const SizedBox.shrink()
+                            : Padding(
+                                padding: const EdgeInsets.only(top: 10),
+                                child: Md3Banner(
+                                  colors: _c,
+                                  tone: _backupFailed
+                                      ? Md3BannerTone.error
+                                      : Md3BannerTone.success,
+                                  message: _backupHint!,
+                                ),
+                              ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }
 
+  Widget _panelSchemeSection() {
+    final dur = _s.animations ? kMd3Fast : Duration.zero;
+    return Md3Section(
+      colors: _c,
+      title: '面板配色',
+      icon: Icons.palette_outlined,
+      children: [
+        Padding(
+          padding: const EdgeInsets.all(18),
+          child: AnimatedBuilder(
+            animation: Listenable.merge([
+              Wallpaper.dominantSeed,
+              Wallpaper.dominantColor,
+            ]),
+            builder: (context, _) {
+              final wallColor =
+                  Wallpaper.dominantSeed.value ?? Wallpaper.dominantColor.value;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '为控制面板选择预设色调，或随当前桌面壁纸实时莫奈取色。',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: _c.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    children: [
+                      for (final preset in kPanelSchemePresets)
+                        _panelSchemePill(
+                          preset: preset,
+                          previewColor: preset.id == 'monet'
+                              ? (wallColor ?? preset.seed)
+                              : preset.seed,
+                          duration: dur,
+                        ),
+                    ],
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _panelSchemePill({
+    required PanelSchemePreset preset,
+    required Color previewColor,
+    required Duration duration,
+  }) {
+    final selected = _s.panelScheme == preset.id;
+    final starColor = previewColor.computeLuminance() > 0.5
+        ? const Color(0xCC000000)
+        : Colors.white;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: () {
+          _s.panelScheme = preset.id;
+          panelThemeRevision.value++;
+          _commit();
+        },
+        child: AnimatedScale(
+          scale: selected ? 1.03 : 1.0,
+          duration: duration,
+          curve: kMd3SpringCurve,
+          child: AnimatedContainer(
+            duration: duration,
+            curve: kMd3Curve,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+            decoration: BoxDecoration(
+              color: selected ? _c.primaryContainer : _c.surfaceContainerHigh,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: selected ? _c.primary : _c.outlineVariant,
+                width: selected ? 1.5 : 1.0,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 16,
+                  height: 16,
+                  decoration: BoxDecoration(
+                    color: previewColor,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: const Color(0x33FFFFFF),
+                      width: 0.75,
+                    ),
+                  ),
+                  child: preset.id == 'monet'
+                      ? Icon(Icons.auto_awesome, size: 10, color: starColor)
+                      : null,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  preset.label,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                    color: selected ? _c.onPrimaryContainer : _c.onSurface,
+                  ),
+                ),
+                if (selected) ...[
+                  const SizedBox(width: 6),
+                  Icon(Icons.check_rounded, size: 14, color: _c.primary),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _toggleAutoStart(bool on) async {
-    // 先乐观改开关，写失败再弹回去——注册表写入通常是毫秒级，
-    // 让开关卡住等 native 反而显得迟钝
     setState(() => _autoStart = on);
     Log.i('panel', '开机自启 -> $on');
     try {
@@ -2357,7 +2851,7 @@ class _ControlPanelState extends State<ControlPanel> {
       setState(() {
         _autoStart = !on;
         _backupFailed = true;
-        _backupHint = '无法修改启动项：$e';
+        _backupHint = '无法更新开机启动设置：$e';
       });
     }
   }
@@ -2368,21 +2862,19 @@ class _ControlPanelState extends State<ControlPanel> {
       String two(int v) => v.toString().padLeft(2, '0');
       final name = 'glance-backup-${stamp.year}${two(stamp.month)}'
           '${two(stamp.day)}-${two(stamp.hour)}${two(stamp.minute)}.json';
-      // 13.x 起由插件自己把 bytes 写进所选文件，返回的是已保存文件的 Uri
       final uri = await FilePicker.saveFile(
-        dialogTitle: '导出布局备份',
+        dialogTitle: '导出配置备份',
         fileName: name,
         mimeType: 'application/json',
         bytes: utf8.encode(widget.store.encodeConfig(widget.state)),
       );
-      if (uri == null) return; // 用户取消
-      // Windows 上是 file:// URI；别的 scheme（理论上到不了）就原样显示
+      if (uri == null) return;
       final path = uri.scheme == 'file' ? uri.toFilePath() : uri.toString();
       Log.i('panel', '导出备份 ${widget.state.cards.length} 张卡片 -> $path');
       if (!mounted) return;
       setState(() {
         _backupFailed = false;
-        _backupHint = '已导出到 $path';
+        _backupHint = '备份已导出至 $path';
       });
     } catch (e) {
       Log.e('panel', '导出备份失败: $e');
@@ -2401,33 +2893,34 @@ class _ControlPanelState extends State<ControlPanel> {
         type: FileType.custom,
         allowedExtensions: ['json'],
       );
-      // 13.x：取消时返回空列表，不再是 null
-      if (picked.isEmpty) return; // 用户取消
+      if (picked.isEmpty) return;
       final path = picked.single.path;
       if (path == null) return;
 
-      // 先解析再问，别让用户确认完才发现文件是坏的
-      final incoming = widget.store.decodeConfig(await File(path).readAsString());
+      final incoming =
+          widget.store.decodeConfig(await File(path).readAsString());
       if (!mounted) return;
 
       final ok = await _confirmImport(incoming.cards.length);
       if (ok != true || !mounted) return;
 
-      // 就地替换：AppState 的引用被外层持有，不能换对象，只能换字段
       widget.state.settings = incoming.settings;
       widget.state.cards = incoming.cards;
+      _expandedCards
+        ..clear()
+        ..addAll(_initialExpandedCards());
 
       await widget.store.saveNow(widget.state);
-      Log.i('panel',
-          '导入备份 ${incoming.cards.length} 张卡片（来自 $path），布局已整体替换');
-      // 导入会把设置整个换掉，快照跟着重置，否则下一次改动会报出一堆假差异
+      Log.i(
+        'panel',
+        '导入备份 ${incoming.cards.length} 张卡片（来自 $path），布局已整体替换',
+      );
       _settingsSnapshot = widget.state.settings.toJson();
       if (!mounted) return;
       setState(() {
         _backupFailed = false;
-        _backupHint = '已导入 ${incoming.cards.length} 张卡片，布局已恢复。';
+        _backupHint = '已导入 ${incoming.cards.length} 个组件，配置已恢复。';
       });
-      // 让磁贴、面板外壳都按新配置重建
       _maybeBumpThemeRevision();
       widget.onChanged();
     } catch (e) {
@@ -2439,27 +2932,34 @@ class _ControlPanelState extends State<ControlPanel> {
     }
   }
 
-  /// 导入会覆盖当前布局，且没有撤销，问一句
   Future<bool?> _confirmImport(int cardCount) {
     return showDialog<bool>(
       context: context,
       builder: (ctx) => ContentDialog(
         constraints: const BoxConstraints(maxWidth: 420),
-        title: Text('导入备份？',
-            style: TextStyle(
-                fontSize: 16, color: _c.ink, fontWeight: FontWeight.w600)),
+        title: Text(
+          '确认导入备份',
+          style: TextStyle(
+            fontSize: 16,
+            color: _c.onSurface,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
         content: Text(
-          '备份里有 $cardCount 张卡片。导入后当前的 ${widget.state.cards.length} 张卡片'
-          '和全部外观设置都会被覆盖，且无法撤销。',
-          style: TextStyle(fontSize: 13, color: _c.ink70, height: 1.6),
+          '该备份包含 $cardCount 个组件。继续导入将覆盖当前的 ${widget.state.cards.length} 个组件及外观设置，且无法撤销。',
+          style: TextStyle(
+            fontSize: 13,
+            color: _c.onSurfaceVariant,
+            height: 1.6,
+          ),
         ),
         actions: [
           Button(
-            child: Text('取消'),
+            child: const Text('取消'),
             onPressed: () => Navigator.pop(ctx, false),
           ),
           FilledButton(
-            child: Text('覆盖导入'),
+            child: const Text('确认覆盖'),
             onPressed: () => Navigator.pop(ctx, true),
           ),
         ],
@@ -2467,419 +2967,269 @@ class _ControlPanelState extends State<ControlPanel> {
     );
   }
 
-  Widget _about() {
+  // ---------------- 关于 ----------------
+
+  Widget _about(double maxWidth) {
+    final anim = _s.animations;
     final info = _pkgInfo;
-    // 显示成四段，和 exe 属性里看到的文件版本一致，报问题时好对齐
-    final version = info == null
-        ? '获取中…'
-        : 'v${info.version}.${info.buildNumber}';
+    final version =
+        info == null ? '获取中…' : 'v${info.version}.${info.buildNumber}';
     return ListView(
-      padding: const EdgeInsets.fromLTRB(28, 8, 28, 24),
+      padding: const EdgeInsets.fromLTRB(32, 8, 32, 32),
       children: [
-        const SizedBox(height: 28),
-        Center(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(18),
-            child: Image.asset('assets/logo.png',
-                width: 72, height: 72, filterQuality: FilterQuality.medium),
+        _centeredSlot(
+          maxWidth,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Md3Entrance(
+                index: 0,
+                animate: anim,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 24,
+                    vertical: 34,
+                  ),
+                  decoration: BoxDecoration(
+                    color: _c.surfaceContainer,
+                    borderRadius: BorderRadius.circular(28),
+                  ),
+                  child: Column(
+                    children: [
+                      _AboutHeroLogo(colors: _c, animate: anim),
+                      const SizedBox(height: 16),
+                      Text(
+                        'Glance · 一瞥',
+                        style: TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.w600,
+                          color: _c.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Windows 桌面组件',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: _c.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          _miniTag(version, highlighted: true),
+                          _miniTag(appVersion),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 24),
+              Md3Entrance(
+                index: 1,
+                animate: anim,
+                child: Md3Section(
+                  colors: _c,
+                  title: '应用信息',
+                  icon: Icons.info_outline_rounded,
+                  children: [
+                    Md3SettingRow(
+                      colors: _c,
+                      title: '作者',
+                      trailing: Text(
+                        'KiriharaReina © 2026',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: _c.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    Md3SettingRow(
+                      colors: _c,
+                      title: '数据目录',
+                      bottom: Md3PathBox(colors: _c, path: widget.store.dir),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
-        const SizedBox(height: 16),
-        Center(
-          child: Text('Glance · 一瞥',
-              style: TextStyle(
-                  fontSize: 24, fontWeight: FontWeight.w600, color: _c.ink)),
-        ),
-        const SizedBox(height: 6),
-        Center(
-          child: Text('桌面磁贴小组件',
-              style: TextStyle(fontSize: 13, color: _c.ink54)),
-        ),
-        const SizedBox(height: 4),
-        Center(
-          child: Text(version,
-              style: TextStyle(fontSize: 12, color: _c.ink38)),
-        ),
-        const SizedBox(height: 28),
-        _group(title: '信息', icon: Icons.info_outline, children: [
-          _aboutRow('作者', 'KiriharaReina © 2026'),
-          _aboutRow('数据', widget.store.dir, monospace: true),
-        ]),
       ],
     );
   }
 
-  /// 一行只读路径。面板可以被拖得很窄，所以必须能换行——
-  /// 路径动辄上百字符，塞进不换行的 Text 会直接把布局撑破。
-  Widget _pathLine(String path) {
+  // ---------------- 辅助行控件 ----------------
+
+  Widget _emptyBox(
+    IconData icon,
+    String message, {
+    String? actionLabel,
+    VoidCallback? onAction,
+  }) {
     return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 52),
       decoration: BoxDecoration(
-        color: _c.cardBorder.withValues(alpha: 0.35),
-        borderRadius: BorderRadius.circular(4),
+        color: _c.surfaceContainer,
+        borderRadius: BorderRadius.circular(24),
       ),
-      // 长路径以前是直接折行，混在说明文字里显得很乱（反馈里红框圈的就是
-      // 那一段）。改成单行 + 中间省略：盘符和末级目录名是两头有信息量的
-      // 部分，中段那串用户名/版本目录才是可以牺牲的。悬停给出完整路径。
-      child: Tooltip(
-        message: path,
-        child: Text(
-          _elideMiddle(path, 56),
-          maxLines: 1,
-          softWrap: false,
-          overflow: TextOverflow.clip,
-          style: TextStyle(
-            fontSize: 11,
-            color: _c.ink70,
-            height: 1.4,
-            fontFeatures: const [FontFeature.tabularFigures()],
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 52,
+            height: 52,
+            decoration: BoxDecoration(
+              color: _c.secondaryContainer,
+              shape: BoxShape.circle,
+            ),
+            alignment: Alignment.center,
+            child: Icon(icon, size: 24, color: _c.onSecondaryContainer),
           ),
-        ),
+          const SizedBox(height: 16),
+          Text(
+            message,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              color: _c.onSurface,
+            ),
+          ),
+          if (actionLabel != null && onAction != null) ...[
+            const SizedBox(height: 16),
+            Md3PillButton(
+              colors: _c,
+              label: actionLabel,
+              variant: Md3PillVariant.filled,
+              onPressed: onAction,
+            ),
+          ],
+        ],
       ),
     );
   }
 
-  /// 按字符数做中间省略。路径基本是 ASCII，配合等宽数字字体，按字符估宽够用。
-  /// 按 rune 切而不是按下标切：用户名带中文时 `substring` 会把字符劈成两半，
-  /// 末尾留一个问号形的替换符，比超宽还难看。
-  static String _elideMiddle(String s, int max) {
-    // runes 是惰性的：先问长度，别管用不用得上都先把整串拆成 List<String>
-    // （短路径——绝大多数路径都短——每建一行就省一次整串分配）
-    if (s.runes.length <= max) return s;
-    final chars = s.runes.map(String.fromCharCode).toList();
-    final head = (max - 1) ~/ 2;
-    final tail = max - 1 - head;
-    return '${chars.take(head).join()}…${chars.skip(chars.length - tail).join()}';
-  }
-
-  Widget _aboutRow(String label, String value, {bool monospace = false}) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        SizedBox(
-          width: 52,
-          child: Text(label,
-              style: TextStyle(fontSize: 12, color: _c.ink54)),
-        ),
-        Expanded(
-          child: Text(value,
-              style: TextStyle(
-                  fontSize: 12,
-                  color: _c.ink70,
-                  fontFeatures: monospace
-                      ? const [FontFeature.tabularFigures()]
-                      : null)),
-        ),
-      ]),
-    );
-  }
-
-  // ---------------- 通用控件 ----------------
-
-  /// 设置面板的滑块行（标签 + 滑块 + 数值）。
-  ///
-  /// 只是个薄壳：真正会自己重建的是 [_DragSlider]，这里只负责把外观页这批
-  /// 滑块的共性（190px 标签、52px 数值、"多少 px / 百分比" 的写法）收在一处。
-  ///
-  /// [onChanged] 每帧都来（拖动期间），所以它只写设置 + 走 [_commitLive]；
-  /// 松手时 [_DragSlider] 自己再调一次 [onCommit]（这里是 [_commit]），
-  /// 让页面上别的控件跟最终值对齐。
-  Widget _slider(String label, double value, double min, double max, double step,
-      ValueChanged<double> onChanged,
-      {String suffix = '', bool percent = false, int decimals = 0}) {
+  Widget _sliderRow(
+    String label,
+    double value,
+    double min,
+    double max,
+    double step,
+    ValueChanged<double> onChanged, {
+    String suffix = '',
+    bool percent = false,
+    int decimals = 0,
+    Widget? bottom,
+  }) {
     String shown(double v) {
       if (percent) return '${(v * 100).round()}%';
       if (decimals > 0) return v.toStringAsFixed(decimals);
       return '${v.round()}$suffix';
     }
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: _DragSlider(
-        label: label,
-        value: value.clamp(min, max),
-        min: min,
-        max: max,
-        divisions: ((max - min) / step).round(),
-        format: shown,
-        labelStyle: TextStyle(fontSize: 12, color: _c.ink70),
-        valueStyle: TextStyle(fontSize: 11, color: _c.ink60),
-        onChanged: onChanged,
-        onCommit: _commit,
-      ),
+    final slider = Md3DragSlider(
+      colors: _c,
+      label: label,
+      value: value.clamp(min, max),
+      min: min,
+      max: max,
+      divisions: ((max - min) / step).round(),
+      format: shown,
+      onChanged: onChanged,
+      onCommit: _commit,
     );
-  }
-
-  /// 开关行：Win11 设置那样"文字在左、开关在右"，不再把文字塞进开关里
-  Widget _switch(String label, bool value, ValueChanged<bool> onChanged) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Row(children: [
-        Expanded(
-          child: Text(label,
-              style: TextStyle(fontSize: 12.5, color: _c.ink70)),
+    if (bottom == null) return slider;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        slider,
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
+          child: bottom,
         ),
-        const SizedBox(width: 12),
-        ToggleSwitch(checked: value, onChanged: onChanged),
-      ]),
+      ],
     );
   }
 
-  /// Win11 设置的分组样式：**小标题在卡片外面**（组名 + 可选图标），
-  /// 下面一张实色圆角卡片装着这一组的所有行。
-  Widget _group({
-    required String title,
-    IconData? icon,
-    required List<Widget> children,
+  Widget _switchRow(
+    String label,
+    bool value,
+    ValueChanged<bool> onChanged, {
+    String? subtitle,
   }) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 4, bottom: 6),
-            child: Row(children: [
-              if (icon != null) ...[
-                Icon(icon, size: 13, color: _c.ink54),
-                const SizedBox(width: 6),
-              ],
-              Text(title,
-                  style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: _c.ink)),
-            ]),
-          ),
-          Container(
-            padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
-            decoration: BoxDecoration(
-              color: _c.card,
-              borderRadius: BorderRadius.circular(_kRadius),
-              border: Border.all(color: _c.cardBorder),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: children,
-            ),
-          ),
-        ],
-      ),
+    return Md3SettingRow(
+      colors: _c,
+      title: label,
+      subtitle: subtitle,
+      trailing: Md3Switch(colors: _c, value: value, onChanged: onChanged),
     );
   }
 }
 
-/// 设置面板里的滑块行，拖动值自己留在自己的 State 里。
-///
-/// 为什么要单独一个 StatefulWidget：滑块的 onChanged 是**拖动期间每帧**都来的，
-/// 而 [_ControlPanelState] 的 [_commit] 每次都 setState —— 等于拖一下滑块就把
-/// 整个当前页重建一遍（外观页四百多个控件、已放置页每张卡片一整套 fluent 控件）。
-/// 跟组件库磁贴的 [_TileHover] 一个思路：只跟这一行有关的临时状态就放在这一行
-/// 自己身上，别去动整棵子树。本地值的用法和 widgets/kit.dart 里
-/// `PluginSlider._dragging` 完全一致。
-///
-/// 两条回调别搞混：
-///   * [onChanged] 每帧都来，负责把值写进设置并走 [_ControlPanelState._commitLive]
-///     （记账 + 去抖通知，不 setState）；
-///   * [onCommit] 只在松手时来一次，负责 [_ControlPanelState._commit] 里那个
-///     setState —— 页面上**别的**控件（比如"染色到 0 时会怎样"那段提示）靠这一下
-///     跟最终值对齐。
-///
-/// 键盘方向键同样会成对触发 onChangeStart/onChangeEnd（Material 的
-/// increase/decrease 各调一次），所以键盘操作也能正常提交。
-class _DragSlider extends StatefulWidget {
-  const _DragSlider({
-    required this.value,
-    required this.min,
-    required this.max,
-    required this.divisions,
-    required this.format,
-    required this.onChanged,
-    required this.onCommit,
-    this.label,
-    this.labelStyle,
-    this.valueStyle,
-    this.valueWidth = 52,
-  });
+class _AboutHeroLogo extends StatefulWidget {
+  const _AboutHeroLogo({required this.colors, required this.animate});
 
-  /// 外部（设置里）记着的值。没在拖的时候显示它。
-  final double value;
-  final double min;
-  final double max;
-
-  /// 离散档位数；和以前一样由调用方按 step 算，语义不变
-  final int divisions;
-
-  /// 数值怎么写成人看的字（"%"、"120px"、两位小数…）。要收一个参数：
-  /// 拖动过程中显示的是本地值，不是外面传进来的 [value]。
-  final String Function(double) format;
-
-  /// 每帧都来的写穿回调
-  final ValueChanged<double> onChanged;
-
-  /// 松手时的提交回调
-  final VoidCallback onCommit;
-
-  /// 左边的标签；为 null 就是纯"滑块 + 数值"（插件 number 设置项那种）
-  final String? label;
-  final TextStyle? labelStyle;
-  final TextStyle? valueStyle;
-  final double valueWidth;
+  final PanelColors colors;
+  final bool animate;
 
   @override
-  State<_DragSlider> createState() => _DragSliderState();
+  State<_AboutHeroLogo> createState() => _AboutHeroLogoState();
 }
 
-class _DragSliderState extends State<_DragSlider> {
-  /// 拖动中的本地值；null 表示没在拖，显示组件给的值
-  double? _dragging;
-
-  void _handleChanged(double v) {
-    // 只有这一行的 setState：面板本体不参与，页面不重排
-    setState(() => _dragging = v);
-    widget.onChanged(v);
-  }
-
-  void _handleEnd() {
-    setState(() => _dragging = null);
-    widget.onCommit();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final v = (_dragging ?? widget.value).clamp(widget.min, widget.max);
-    return Row(children: [
-      if (widget.label != null)
-        SizedBox(
-          width: 190,
-          child: Text(widget.label!, style: widget.labelStyle),
-        ),
-      Expanded(
-        child: Slider(
-          value: v,
-          min: widget.min,
-          max: widget.max,
-          divisions: widget.divisions,
-          onChanged: _handleChanged,
-          // 取消拖动也会走到 onChangeEnd（_endInteraction 挂在 up/cancel/end
-          // 三处），所以不存在"拖到一半被抢走手势，本地值卡住"的情况
-          onChangeEnd: (_) => _handleEnd(),
-        ),
-      ),
-      SizedBox(
-        width: widget.valueWidth,
-        child: Text(widget.format(v),
-            textAlign: TextAlign.end, style: widget.valueStyle),
-      ),
-    ]);
-  }
-}
-
-/// 组件库磁贴的悬停反馈：整卡上浮 2px + 落影加深。
-///
-/// Win11 设置卡片/商店卡片都有这一层"浮起来"的暗示，告诉用户这张卡是
-/// 一个整体。悬停态放在独立 widget 里，每个磁贴自己管理自己的 hover，
-/// 不用在面板 State 里维护一张 hovered-id 表。动画用 easeOutCubic +
-/// 180ms，与面板其余交互动画同一节奏。
-class _TileHover extends StatefulWidget {
-  const _TileHover({required this.child});
-
-  final Widget child;
-
-  @override
-  State<_TileHover> createState() => _TileHoverState();
-}
-
-class _TileHoverState extends State<_TileHover> {
+class _AboutHeroLogoState extends State<_AboutHeroLogo> {
   bool _hover = false;
 
   @override
   Widget build(BuildContext context) {
+    final c = widget.colors;
     return MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
-        transform: Matrix4.translationValues(0, _hover ? -2 : 0, 0),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(_kRadius),
-          boxShadow: [
-            // 深色主题下黑影几乎不可见——那就让它不可见，不额外发明
-            // 发光效果；浅色主题的落影才是这层反馈的主场
-            if (_hover)
-              const BoxShadow(
-                  color: Color(0x2E000000),
-                  blurRadius: 14,
-                  offset: Offset(0, 6)),
-          ],
+      child: AnimatedScale(
+        scale: _hover ? 1.06 : 1.0,
+        duration: widget.animate ? kMd3Medium : Duration.zero,
+        curve: kMd3SpringCurve,
+        child: Container(
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            gradient: RadialGradient(
+              colors: [
+                c.primary.withValues(alpha: c.light ? 0.2 : 0.28),
+                Colors.transparent,
+              ],
+            ),
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(20),
+            child: Image.asset(
+              'assets/logo.png',
+              width: 76,
+              height: 76,
+              filterQuality: FilterQuality.medium,
+            ),
+          ),
         ),
-        child: widget.child,
       ),
-    );
-  }
-}
-
-/// fluent 的 TextBox 需要外部持有 controller，包一层自己管理生命周期。
-class _LwTextBox extends StatefulWidget {
-  const _LwTextBox({
-    required this.initial,
-    this.placeholder,
-    this.onSubmitted,
-  });
-
-  final String initial;
-  final String? placeholder;
-  final ValueChanged<String>? onSubmitted;
-
-  @override
-  State<_LwTextBox> createState() => _LwTextBoxState();
-}
-
-class _LwTextBoxState extends State<_LwTextBox> {
-  late final TextEditingController _controller =
-      TextEditingController(text: widget.initial);
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return TextBox(
-      controller: _controller,
-      placeholder: widget.placeholder,
-      onSubmitted: widget.onSubmitted,
     );
   }
 }
 
 // ---------------- 插件 number 设置项的取值 ----------------
 
-/// 把滑块值对齐到插件声明的 step 上。
-///
-/// 这里过去写的是 `nv.round()`，等于不管 step 是多少都取整到个位——
-/// 插件声明 step:0.1 时用户根本存不进小数：拖到 0.3 存成 0、拖到 0.6 存成 1。
-/// 内置那几个设置项（网格像素、历史条数）本来就是整数，所以一直没暴露出来，
-/// 但插件清单里的 number 字段是允许带小数的。
-///
-/// 对齐到 step 而不是直接存原值：滑块给的是连续值，不归一下会存进
-/// 0.30000000000000004 这种浮点噪声，写进 config.json 难看，插件那边拿它
-/// 比较相等也会出意外。step 为整数时结果转回 int，免得整数项被写成 "5.0"。
 @visibleForTesting
 num snapNumber(double raw, double min, double step) {
   if (step <= 0) return raw;
   final snapped = min + ((raw - min) / step).round() * step;
-  // 浮点累加会漂，按 step 的小数位数收尾
   final decimals = decimalsOf(step);
   final fixed = double.parse(snapped.toStringAsFixed(decimals));
   return decimals == 0 ? fixed.toInt() : fixed;
 }
 
-/// step 有几位小数——取整和显示都按它来
 @visibleForTesting
 int decimalsOf(double step) {
   if (step == step.roundToDouble()) return 0;
@@ -2896,17 +3246,11 @@ String formatNumber(double v, double step) {
 
 // ---------------- 设置改动的可读描述 ----------------
 
-/// 算出两份设置快照之间"到底改了哪几项"，每项写成「键: 旧值 -> 新值」。
-///
-/// 单独抽出来是因为这是纯数据变换，值得直接测：配置类问题（"我明明关了它
-/// 怎么还在"）最难查，靠的就是这行日志，而它一旦退化成只说"设置变了"，
-/// 就等于没写。
-///
-/// 用快照对比而不是在每个控件回调里各写一行：设置项有几十个，靠人肉埋点迟早
-/// 会漏，插件市场以后还会带进来新的。这里一次对比全覆盖。
 @visibleForTesting
 List<String> describeSettingsDiff(
-    Map<String, Object?> before, Map<String, Object?> after) {
+  Map<String, Object?> before,
+  Map<String, Object?> after,
+) {
   final changed = <String>[];
   after.forEach((key, value) {
     final old = before[key];

@@ -27,6 +27,10 @@ class Lrc {
   // [mm:ss.xx] 或 [mm:ss:xx]（少数源用冒号）或 [mm:ss]
   static final _timeRe = RegExp(r'\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]');
 
+  // 增强型 LRC 行内逐字时间戳（<00:24.140> / <120,450>）
+  static final _inlineTimeRe =
+      RegExp(r'<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>|<\d+,\d+(?:,\d+)?>');
+
   // 元信息行：[ti:标题] [ar:歌手] [al:专辑] [by:] 等
   static final _metaRe = RegExp(r'^\[[a-zA-Z]+:');
   static final _offsetRe = RegExp(r'^\[offset:\s*([+-]?\d+)\s*\]', caseSensitive: false);
@@ -65,8 +69,12 @@ class Lrc {
 
       if (stamps.isEmpty) continue;
 
-      // 去掉所有时间戳后剩下的才是正文；元信息行兜一下
-      final textPart = line.replaceAll(_timeRe, '').trim();
+      // 去掉行首与行内所有时间戳后剩下的才是正文；元信息行兜一下
+      final textPart = line
+          .replaceAll(_timeRe, '')
+          .replaceAll(_inlineTimeRe, '')
+          .replaceAll(_multiSpaceRe, ' ')
+          .trim();
       if (_metaRe.hasMatch(textPart)) continue;
 
       for (final t in stamps) {
@@ -296,23 +304,79 @@ class Lrc {
   static Map<String, Object?>? pickSongStrictFirst(
       List<Map<String, Object?>> songs, String title, String artist,
       int durMs) {
-    final strict = pickSong(songs, title, artist, durMs, allowStripTail: false);
-    if (strict != null) return strict;
-    return pickSong(songs, title, artist, durMs, allowStripTail: true);
+    final ranked = rankSongsStrictFirst(songs, title, artist, durMs);
+    return ranked.isEmpty ? null : ranked.first;
   }
 
   static Map<String, Object?>? pickSong(
       List<Map<String, Object?>> songs, String title, String artist, int durMs,
       {bool allowStripTail = true}) {
-    if (songs.isEmpty) return null;
+    final ranked = rankSongs(
+      songs,
+      title,
+      artist,
+      durMs,
+      allowStripTail: allowStripTail,
+    );
+    return ranked.isEmpty ? null : ranked.first;
+  }
+
+  /// 对搜索候选做严格匹配优先排序：先放严格命中的候选，再追加去重后的剥后缀候选。
+  static List<Map<String, Object?>> rankSongsStrictFirst(
+    List<Map<String, Object?>> songs,
+    String title,
+    String artist,
+    int durMs,
+  ) {
+    if (songs.isEmpty) return const [];
+    final strict = rankSongs(songs, title, artist, durMs, allowStripTail: false);
+    final relaxed = rankSongs(songs, title, artist, durMs, allowStripTail: true);
+
+    final out = <Map<String, Object?>>[];
+    final seenKeys = <String>{};
+    final seenRefs = Set<Map<String, Object?>>.identity();
+
+    bool addIfNew(Map<String, Object?> s) {
+      final src = '${s['_source'] ?? ''}';
+      final rawKey = '${s['_key'] ?? ''}';
+      final keyPart = rawKey.isNotEmpty ? rawKey : '${s['id'] ?? ''}';
+      if (src.isEmpty && keyPart.isEmpty) {
+        if (!seenRefs.add(s)) return false;
+      } else {
+        if (!seenKeys.add('$src:$keyPart')) return false;
+      }
+      out.add(s);
+      return true;
+    }
+
+    for (final s in strict) {
+      addIfNew(s);
+    }
+    for (final s in relaxed) {
+      addIfNew(s);
+    }
+    return out;
+  }
+
+  /// 给搜索候选打分，过滤未过歌名闸或总分不足 60 的条目并按分数降序返回。
+  static List<Map<String, Object?>> rankSongs(
+    List<Map<String, Object?>> songs,
+    String title,
+    String artist,
+    int durMs, {
+    bool allowStripTail = true,
+  }) {
+    if (songs.isEmpty) return const [];
     Log.i('lyrics', '匹配「$title」/「$artist」${durMs}ms '
         '候选 ${songs.length} 首${allowStripTail ? '（含剥后缀）' : '（严格）'}');
     final nt = norm(title);
+    final ntCore = norm(_stripNameTail(title));
     final na = norm(artist);
-    Map<String, Object?>? best;
-    var bestScore = -1e9;
-    // best 那首的**歌名得分**，单独留一份给循环后的否决闸用。
-    var bestNameScore = 0.0;
+
+    final passed = <({Map<String, Object?> song, double score, int index})>[];
+    Map<String, Object?>? bestOverall;
+    var bestOverallScore = -1e9;
+    var bestOverallNameScore = 0.0;
 
     for (var i = 0; i < songs.length; i++) {
       final s = songs[i];
@@ -322,7 +386,8 @@ class Lrc {
         for (final a in artists) '${(a as Map)['name'] ?? ''}',
       ];
       final an = norm(names.join('/'));
-      final sn = norm('${s['name'] ?? ''}');
+      final rawName = '${s['name'] ?? ''}';
+      final sn = norm(rawName);
       var score = 0.0;
 
       // 歌手是最硬的信号：对上加分，明确对不上扣分，取不到就不表态。
@@ -362,15 +427,7 @@ class Lrc {
       }
 
       // 时长：五档（照 Lyricify 的 DurationMatch）。
-      //
-      // 原实现只有"≤3 秒 +80、超过按秒扣分"两档，3.2 秒和 12 秒得到的
-      // 分数几乎一样，区分度不够。Lyricify 的分档更细：完全相等 7 分、
-      // <0.3 秒 6 分、<0.7 秒 5 分、<1.5 秒 4 分、<3.5 秒 2 分，
-      // ≥3.5 秒直接判不匹配（0 分且不再给任何补救机会）。
       final dur = (s['duration'] as num?)?.toInt() ?? 0;
-      // LRCLIB 有条目把 duration 记成 1 秒（实测《Ripples of Past Reverie
-      // (Chinese Ver.)》7 个候选全是 191s 的"时长差"）——太短的一律当没填，
-      // 跳过时长规则，否则正确的候选会被全拒、语言筛选根本没机会跑。
       if (durMs > 0 && dur > 0 && dur >= 10000) {
         final diff = (dur - durMs).abs();
         if (diff == 0) {
@@ -390,25 +447,21 @@ class Lrc {
       }
 
       // 标题只加分不重扣（繁简、异体字、翻译名都会让字面对不上）。
-      // 歌手单独搜时 nt 为空，必须跳过，否则 indexOf('') 恒成立。
-      // 歌名先剥掉「- 」「(」「（」这类分隔符后的内容再比（Lyricify 的
-      // NameMatch）。真实场景：「天元 - 纯音乐」和「天元」是同一首，
-      // 旧规则走 contains 只能拿到 25 分，加上时长也够不到门槛。
-      final snCore = _stripNameTail(sn);
-      // 这一首的歌名得分。**单独记下来**是因为"歌名完全不像"要能一票否决，
-      // 见循环之后那道闸。合并进 score 之后就看不出这分是从哪来的了。
+      // 先剥掉「- 」「(」「（」后缀再归一化，避免 norm 预先吞掉分隔符导致剥后缀失效。
+      final snCore = norm(_stripNameTail(rawName));
       double nameScore = 0;
       if (nt.isNotEmpty && sn.isNotEmpty) {
         if (sn == nt) {
           nameScore = 40.0;
         } else if (allowStripTail &&
-            (snCore == nt || snCore == _stripNameTail(nt))) {
-          // 剥掉后缀后一致：只作**次选**（分数明显低于完全相等），
-          // 否则同名不同版本（English / Chinese version）会失去区分度。
+            snCore.isNotEmpty &&
+            (snCore == nt || (ntCore.isNotEmpty && snCore == ntCore))) {
+          // 剥掉后缀后一致：只作次选，否则同名不同版本会失去区分度。
           nameScore = 12.0;
         } else if (sn.contains(nt) || nt.contains(sn)) {
           nameScore = 25.0;
-        } else if (allowStripTail && snCore.isNotEmpty &&
+        } else if (allowStripTail &&
+            snCore.isNotEmpty &&
             (snCore.contains(nt) || nt.contains(snCore))) {
           nameScore = 8.0;
         } else {
@@ -424,14 +477,17 @@ class Lrc {
       // 搜索引擎的排序本身就是信息，靠前的略微加分
       score += max(0, 10 - i * 2);
 
-      if (score > bestScore) {
-        bestScore = score;
-        best = s;
-        bestNameScore = nameScore;
+      if (score > bestOverallScore) {
+        bestOverallScore = score;
+        bestOverall = s;
+        bestOverallNameScore = nameScore;
+      }
+
+      if (nameScore > 0 && score >= 60) {
+        passed.add((song: s, score: score, index: i));
       }
     }
-    // 候选明细：这类"选错版本"的问题只能靠它定位——光看"命中 N 行"
-    // 根本不知道是从多少首里挑的、挑中的那首标题时长对不对。
+
     for (var i = 0; i < songs.length; i++) {
       final s = songs[i];
       final names = [
@@ -445,28 +501,16 @@ class Lrc {
           '${diff >= 0 ? " 时长差 ${diff}s" : ''}');
     }
 
-    // ---- 歌名否决闸：歌名完全不像的，一律不选 ----
-    //
-    // 歌手和时长都对，**不代表是同一首歌** ——「翻唱专辑」正好就是这个形状：
-    // 同一个歌手、长度接近（甚至完全一致），但唱的是别人的歌。
-    //
-    // 实测（用户截图）：「嚣张」/「en王翊恩」。网易云没有 en 的原版《嚣张》，
-    // 于是走"只搜歌手"兜底，拿到他翻唱的 30 首；其中「最佳损友」（他翻唱
-    // 陈奕迅那首）**歌手匹配 +60、时长差仅 2s +66**，总分碾压，而歌名
-    // 「最佳损友」和「嚣张」一个字都不沾。旧规则"标题只加分不重扣"让它
-    // 顺利过关，屏幕上就放起了陈奕迅那首的词。用户原话是"这歌词根本不对"。
-    //
-    // 所以：**歌名必须至少有一点像**（同 / 包含 / 剥后缀 / 相似度 ≥ 0.3）。
-    // 这一条会牺牲"歌名被翻译成外语"的场景（那时歌名相似度是 0），但那种
-    // 情况本来就该由"只搜歌手"的兜底之外的路径去救——放它进来只会换来
-    // 一首完全不相干的歌词，比"没找到"糟糕得多。
-    if (best != null && bestNameScore <= 0) {
+    if (passed.isEmpty && bestOverall != null && bestOverallNameScore <= 0) {
       Log.i('lyrics',
-          '✗ 拒绝「${best['name']}」：歌手/时长都对得上，但歌名与「$title」完全不像'
+          '✗ 拒绝「${bestOverall['name']}」：歌手/时长都对得上，但歌名与「$title」完全不像'
           '（翻唱专辑的典型形状）');
-      return null;
     }
 
-    return bestScore >= 60 ? best : null;
+    passed.sort((a, b) {
+      final cmp = b.score.compareTo(a.score);
+      return cmp != 0 ? cmp : a.index.compareTo(b.index);
+    });
+    return [for (final e in passed) e.song];
   }
 }

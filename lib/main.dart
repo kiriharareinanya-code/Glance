@@ -22,6 +22,7 @@ import 'widgets/spec.dart';
 import 'store/store.dart';
 import 'ui/app_root.dart';
 import 'ui/panel_app.dart';
+import 'ui/tile_card_host.dart';
 
 Future<void> main(List<String> args) async {
   // 性能探针在 _bootstrap 里挂（--verbose 才开）：它要用 SchedulerBinding，
@@ -152,6 +153,11 @@ Future<void> _bootstrap(List<String> args) async {
     Log.i('app', '--test-sentry 已发出，检查 Sentry 面板');
   }
 
+  final showOobeArg = args.contains('--oobe');
+  if (showOobeArg) {
+    panelOobeRequest.value = true;
+  }
+
   // runWidget 而不是 runApp：这个进程要开两个窗口——覆盖整个虚拟屏幕的磁贴层,
   // 和任务栏里那个独立的设置窗口。两个窗口共用**同一个引擎、同一个 isolate**，
   // 控制面板因此还能直接改 AppState 里的对象（缘由见 panel_window.h 顶部）。
@@ -159,7 +165,8 @@ Future<void> _bootstrap(List<String> args) async {
   runWidget(_MultiViewRoot(
     state: state,
     store: store,
-    openPanel: args.contains('--panel'),
+    openPanel:
+        args.contains('--panel') || showOobeArg || !state.settings.oobeCompleted,
   ));
 }
 
@@ -187,6 +194,8 @@ class _MultiViewRoot extends StatefulWidget {
 
 class _MultiViewRootState extends State<_MultiViewRoot> {
   ui.FlutterView? _panelView;
+  final TileViewRegistry _tileRegistry = TileViewRegistry();
+  int _tileRevision = 0;
 
   /// 设置窗口那个视图要直接调 AppRoot 的方法（添加卡片要读桌面视图的
   /// 尺寸来找空位）。同一个 isolate，所以这是真正的对象引用。
@@ -195,7 +204,20 @@ class _MultiViewRootState extends State<_MultiViewRoot> {
   @override
   void initState() {
     super.initState();
+    _tileRegistry.addListener(_onTilesChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) => _createWindows());
+  }
+
+  void _onTilesChanged() {
+    if (!mounted) return;
+    setState(() => _tileRevision++);
+  }
+
+  @override
+  void dispose() {
+    _tileRegistry.removeListener(_onTilesChanged);
+    _tileRegistry.dispose();
+    super.dispose();
   }
 
   Future<void> _createWindows() async {
@@ -245,10 +267,11 @@ class _MultiViewRootState extends State<_MultiViewRoot> {
           // 而 Flutter 的无障碍桥假设根节点永远不会被重新挂载。
           key: ValueKey('view:${desktop.viewId}'),
           view: desktop,
-          child: VectraApp(
+          child: GlanceApp(
             appKey: _appKey,
             state: widget.state,
             store: widget.store,
+            tileRegistry: _tileRegistry,
           ),
         ),
       if (_panelView != null)
@@ -269,21 +292,45 @@ class _MultiViewRootState extends State<_MultiViewRoot> {
                 : const SizedBox.shrink(),
           ),
         ),
+      for (final card in widget.state.cards)
+        if (_tileRegistry.activeTiles[card.id] case final entry?)
+          View(
+            key: ValueKey('tileView:${entry.view.viewId}'),
+            view: entry.view,
+            child: TileCardHost(
+              key: ValueKey('tileCard:${card.id}'),
+              card: card,
+              state: widget.state,
+              store: widget.store,
+              appKey: _appKey,
+              registry: _tileRegistry,
+              position: entry.pos,
+              revision: _tileRevision,
+            ),
+          ),
+      for (final pooled in _tileRegistry.pooledViews)
+        View(
+          key: ValueKey('tileView:${pooled.viewId}'),
+          view: pooled,
+          child: const SizedBox.shrink(),
+        ),
     ]);
   }
 }
 
-class VectraApp extends StatelessWidget {
-  const VectraApp({
+class GlanceApp extends StatelessWidget {
+  const GlanceApp({
     super.key,
     required this.appKey,
     required this.state,
     required this.store,
+    this.tileRegistry,
   });
 
   final AppState state;
   final Store store;
   final GlobalKey<AppRootState> appKey;
+  final TileViewRegistry? tileRegistry;
 
   @override
   Widget build(BuildContext context) {
@@ -299,6 +346,7 @@ class VectraApp extends StatelessWidget {
             key: appKey,
             state: state,
             store: store,
+            tileRegistry: tileRegistry,
                   ),
       ),
     );

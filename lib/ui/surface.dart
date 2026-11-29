@@ -19,7 +19,7 @@ import 'package:flutter/material.dart';
 import '../core/grid.dart';
 import '../core/hit.dart';
 import '../core/logger.dart';
-import '../core/perf_probe.dart';  // --verbose 时的性能探针
+import '../core/perf_probe.dart'; // --verbose 时的性能探针
 import '../core/snap.dart' as snap;
 import '../model/card.dart';
 import '../model/settings.dart';
@@ -44,12 +44,18 @@ class DesktopSurface extends StatefulWidget {
     required this.state,
     required this.store,
     required this.buildPluginBody,
+    this.desktopIcons = const [],
+    this.desktopGrid,
+    this.onRefreshDesktopLayout,
     this.onCardSecondaryTap,
     this.onCardAnchor,
   });
 
   final AppState state;
   final Store store;
+  final List<snap.Rect> desktopIcons;
+  final snap.DesktopGrid? desktopGrid;
+  final VoidCallback? onRefreshDesktopLayout;
 
   /// 卡片内容由外部注入（原生组件）
   final Widget Function(WidgetCard card, Size size) buildPluginBody;
@@ -87,6 +93,9 @@ class DesktopSurfaceState extends State<DesktopSurface> {
   /// 所以这份"别人在哪"的矩形表在按下那一刻算一次就够，不必每帧重建 ——
   /// 每帧重建等于每帧 N 次 Rect 分配，拖得越久越像在自己给自己制造垃圾。
   List<snap.Rect> _dragOthers = const [];
+
+  /// 拖拽时禁止压上的障碍物（其它卡片 + 开启避让时的桌面图标）。
+  List<snap.Rect> _dragObstacles = const [];
 
   /// 拖拽期间的窗口可视范围，同样按下时取一次（拖拽中窗口尺寸不会变）。
   Size _dragBounds = Size.zero;
@@ -303,21 +312,24 @@ class DesktopSurfaceState extends State<DesktopSurface> {
     final rects = [
       for (final c in _cards)
         HitRect(
-            id: c.id,
-            x: c.x,
-            y: c.y,
-            w: _px(c).w,
-            h: _px(c).h,
-            z: c.z.toDouble()),
+          id: c.id,
+          x: c.x,
+          y: c.y,
+          w: _px(c).w,
+          h: _px(c).h,
+          z: c.z.toDouble(),
+        ),
     ];
     final id = topmostAt(p.dx, p.dy, rects, radius: _settings.cardRadius);
     if (id == null) return null;
     return _cards.firstWhere((c) => c.id == id);
   }
 
-  void _raise(WidgetCard card) {
+  bool _raise(WidgetCard card) {
     final maxZ = _cards.fold<int>(0, (m, c) => c.z > m ? c.z : m);
-    if (card.z != maxZ) card.z = maxZ + 1;
+    if (card.z == maxZ) return false;
+    card.z = maxZ + 1;
+    return true;
   }
 
   // ---------------- 指针 ----------------
@@ -331,8 +343,8 @@ class DesktopSurfaceState extends State<DesktopSurface> {
     final card = _cardAt(e.localPosition);
     if (card == null) return;
 
-    final isTouch = e.kind == PointerDeviceKind.touch ||
-        e.kind == PointerDeviceKind.stylus;
+    final isTouch =
+        e.kind == PointerDeviceKind.touch || e.kind == PointerDeviceKind.stylus;
 
     // 右键卡片 = 打开这张卡片的设置
     if (!isTouch && (e.buttons & kSecondaryButton) != 0) {
@@ -344,7 +356,9 @@ class DesktopSurfaceState extends State<DesktopSurface> {
     // 都会启动一次拖拽，卡片被悄悄挪走。（实测右键点在卡片上就把布局搞乱了）
     if (!isTouch && (e.buttons & kPrimaryButton) == 0) return;
 
-    setState(() => _raise(card));
+    if (_raise(card)) {
+      setState(() {});
+    }
 
     if (_settings.locked) return;
 
@@ -381,6 +395,11 @@ class DesktopSurfaceState extends State<DesktopSurface> {
       for (final c in _cards)
         if (c.id != card.id) snap.Rect(c.x, c.y, _px(c).w, _px(c).h),
     ];
+    _dragObstacles = [
+      ..._dragOthers,
+      if (_settings.avoidDesktopIcons) ...widget.desktopIcons,
+    ];
+    widget.onRefreshDesktopLayout?.call();
     _dragBounds = MediaQuery.of(context).size;
     // 拖拽期间所有卡片的位移动画掐成零（见 _animDuration）。走 notifier 而不是
     // setState：这一次全量重建是必要的，但只有"开始拖"这一次。
@@ -407,9 +426,11 @@ class DesktopSurfaceState extends State<DesktopSurface> {
     final size = _px(card);
     final target = e.localPosition - _grabOffset;
 
-    // _dragOthers / _dragBounds 在 _beginDrag 里取过一次，整场拖拽不变
+    // _dragOthers / _dragObstacles / _dragBounds 在 _beginDrag 里取过一次，整场拖拽不变
     final others = _dragOthers;
+    final obstacles = _dragObstacles;
     final bounds = _dragBounds;
+    final activeGrid = _settings.alignDesktopGrid ? widget.desktopGrid : null;
     late final snap.SnapResult r;
     if (_settings.snapEnabled) {
       r = snap.resolve(
@@ -418,6 +439,24 @@ class DesktopSurfaceState extends State<DesktopSurface> {
         threshold: _settings.snapThreshold,
         gutter: _settings.gridGap.toDouble(),
         bounds: (w: bounds.width, h: bounds.height),
+        desktopGrid: activeGrid,
+      );
+    } else if (activeGrid != null) {
+      final g = snap.snapToDesktopGrid(
+        target.dx,
+        target.dy,
+        activeGrid,
+        minX: 0,
+        minY: 0,
+        maxX: math.max(0, bounds.width - size.w),
+        maxY: math.max(0, bounds.height - size.h),
+      );
+      r = snap.SnapResult(
+        x: g.x,
+        y: g.y,
+        guides: const [],
+        snappedX: true,
+        snappedY: true,
       );
     } else {
       r = snap.SnapResult(
@@ -429,15 +468,17 @@ class DesktopSurfaceState extends State<DesktopSurface> {
       );
     }
 
-    // 磁贴不许互相覆盖——反馈原文就是"多个小组件之间可以覆…"。候选落点
-    // 若压在别的卡片上，就**分轴退回**：能走的那一轴继续跟手，被挡的那一轴
-    // 保持原位。比整体退回原地方便得多，手感接近 2D 平台游戏的贴墙滑动。
+    // 磁贴不许互相覆盖（并可选避开桌面图标）。候选落点若压在障碍物上，
+    // 就**分轴退回**：能走的那一轴继续跟手，被挡的那一轴保持原位。
     var nx = r.x;
     var ny = r.y;
     bool overlapped(double x, double y) {
       final t = snap.Rect(x, y, size.w, size.h);
-      for (final o in others) {
-        if (t.x < o.right && t.right > o.x && t.y < o.bottom && t.bottom > o.y) {
+      for (final o in obstacles) {
+        if (t.x < o.right &&
+            t.right > o.x &&
+            t.y < o.bottom &&
+            t.bottom > o.y) {
           return true;
         }
       }
@@ -480,6 +521,7 @@ class DesktopSurfaceState extends State<DesktopSurface> {
     _dragCard = null;
     _moved = false;
     _dragOthers = const [];
+    _dragObstacles = const [];
     // 恢复位移动画（一次全量 tile 重建）。先清 _dragCard 再动信号，
     // 这样紧接着的 _pushRegion 才不会被"拖拽中"这条挡掉。
     _dragId.value = null;
@@ -495,8 +537,10 @@ class DesktopSurfaceState extends State<DesktopSurface> {
     // 只记落点，不记过程：拖动中每帧都记的话，一次拖拽就能刷几百行，
     // 真正有用的信息反而被冲掉了。
     if (moved && card != null) {
-      Log.i('surface',
-          '拖动 ${card.pluginId}(${card.id}) 落到 ${card.x.round()},${card.y.round()}');
+      Log.i(
+        'surface',
+        '拖动 ${card.pluginId}(${card.id}) 落到 ${card.x.round()},${card.y.round()}',
+      );
     }
     if (_editingId != null) _scheduleEditIdle();
   }
@@ -525,7 +569,7 @@ class DesktopSurfaceState extends State<DesktopSurface> {
     // 拖拽时把其它卡片的动画也掐掉，画面就干净了。想要彻底关掉这个动效的
     // 话，设置里那个"动画效果（拖拽缓动与插件内容切换）"开关一直都在。
     if (_dragCard != null) return Duration.zero;
-    return const Duration(milliseconds: 260);
+    return const Duration(milliseconds: 360);
   }
 
   @override
@@ -534,43 +578,50 @@ class DesktopSurfaceState extends State<DesktopSurface> {
     // 卡片几何可能刚被外层改过（加卡/删卡/改尺寸/面板里改网格），
     // 等这一帧落定之后跟 native 对一次账。
     WidgetsBinding.instance.addPostFrameCallback((_) => _syncRegion());
-    return Listener(
-      behavior: HitTestBehavior.translucent,
-      onPointerDown: _onPointerDown,
-      onPointerMove: _onPointerMove,
-      onPointerUp: _onPointerUp,
-      onPointerCancel: _onPointerUp,
-      // Stack 里全是 Positioned 子节点时，自身会塌缩成约束允许的最小尺寸，
-      // 外层 Listener 也就没有命中面积，指针事件永远进不来。必须撑满。
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          for (final card in _sortedByZ())
-            _CardTile(
-              // key 必须按卡片身份给。子节点是按 z 排序的，按下任意一张卡片都会
-              // 改变 z、从而改变列表顺序；没有 key 时 Flutter 按下标复用 element，
-              // 同一个 tile 会被换给另一张卡片，于是它从旧卡片的
-              // 位置动画到新卡片的位置 —— 表现为按下去的瞬间"抽一下"。
-              key: ValueKey(card.id),
-              card: card,
-              position: _posOf(card),
-              // 拖拽信号：非 null 表示"有人在拖"，位移动画要掐成零时长
-              dragId: _dragId,
-              settings: _settings,
-              dataDir: widget.store.dir,
-              editing: _editingId == card.id,
-              duration: _animDuration(card),
-              buildPluginBody: widget.buildPluginBody,
+    return ValueListenableBuilder<bool>(
+      valueListenable: NativeBridge.desktopVisible,
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: _onPointerDown,
+        onPointerMove: _onPointerMove,
+        onPointerUp: _onPointerUp,
+        onPointerCancel: _onPointerUp,
+        // Stack 里全是 Positioned 子节点时，自身会塌缩成约束允许的最小尺寸，
+        // 外层 Listener 也就没有命中面积，指针事件永远进不来。必须撑满。
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            for (final card in _sortedByZ())
+              _CardTile(
+                // key 必须按卡片身份给。子节点是按 z 排序的，按下任意一张卡片都会
+                // 改变 z、从而改变列表顺序；没有 key 时 Flutter 按下标复用 element，
+                // 同一个 tile 会被换给另一张卡片，于是它从旧卡片的
+                // 位置动画到新卡片的位置 —— 表现为按下去的瞬间"抽一下"。
+                key: ValueKey(card.id),
+                card: card,
+                position: _posOf(card),
+                // 拖拽信号：非 null 表示"有人在拖"，位移动画要掐成零时长
+                dragId: _dragId,
+                settings: _settings,
+                dataDir: widget.store.dir,
+                editing: _editingId == card.id,
+                duration: _animDuration(card),
+                buildPluginBody: widget.buildPluginBody,
+              ),
+            // 辅助线自带一层重绘边界：它拖动时每帧都变，没有边界就会把整面墙
+            // 的图层拖脏，让已经优化好的卡片绘制白做。
+            RepaintBoundary(
+              child: ValueListenableBuilder<List<snap.Guide>>(
+                valueListenable: _guides,
+                builder: (context, guides, _) => GuidesLayer(guides: guides),
+              ),
             ),
-          // 辅助线自带一层重绘边界：它拖动时每帧都变，没有边界就会把整面墙
-          // 的图层拖脏，让已经优化好的卡片绘制白做。
-          RepaintBoundary(
-            child: ValueListenableBuilder<List<snap.Guide>>(
-              valueListenable: _guides,
-              builder: (context, guides, _) => GuidesLayer(guides: guides),
-            ),
-          ),
-        ],
+          ],
+        ),
+      ),
+      builder: (context, visible, child) => TickerMode(
+        enabled: visible,
+        child: child!,
       ),
     );
   }
@@ -631,55 +682,60 @@ class _CardTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 内容只依赖卡片/尺寸/设置/编辑状态，在 tile 父级 build 时更新；
+    // 位置和拖拽信号的 builder 只重建 AnimatedPositioned。
+    final size = _px;
+    final content = RepaintBoundary(
+      child: AnimatedSize(
+        // 同上：这行也被 `【临时定位C】` 掐成了 Duration.zero。
+        // 配合 M3 Emphasized 非线性曲线，尺寸切换与位移节奏统一且顺滑。
+        duration: settings.animations
+            ? const Duration(milliseconds: 340)
+            : Duration.zero,
+        curve: const Cubic(0.05, 0.7, 0.1, 1.0),
+        alignment: Alignment.topLeft,
+        child: CardView(
+          card: card,
+          settings: settings,
+          dataDir: dataDir,
+          width: size.w,
+          height: size.h,
+          editing: editing,
+          // 插件按尺寸自己排版（比如歌词卡按高度算能放几行），
+          // 给它的必须是刨掉 CardView 内边距之后的真实可用尺寸，
+          // 不然算出来的内容天生比卡片能装下的更高，底部溢出。
+          child: buildPluginBody(
+            card,
+            Size(
+              math.max(0, size.w - CardView.contentPadding.horizontal),
+              math.max(0, size.h - CardView.contentPadding.vertical),
+            ),
+          ),
+        ),
+      ),
+    );
+
     // 两层监听：拖拽状态只在外层变（一次拖拽两次），位置在内层变（每帧）。
-    // 合成一个 listenable 反而更贵——每帧都要重新订阅一遍。
+    // 把稳定内容透传为 child，位置更新时不会重新 build CardView 或插件正文。
     return ValueListenableBuilder<String?>(
       valueListenable: dragId,
-      builder: (context, dragging, _) => ValueListenableBuilder<Offset>(
+      child: content,
+      builder: (context, dragging, child) => ValueListenableBuilder<Offset>(
         valueListenable: position,
-        builder: (context, pos, _) {
-          final size = _px;
+        child: child,
+        builder: (context, pos, child) {
           // 正在拖的那张必须零时长：动画会让它落后于指针，手感立刻就散了。
           // 其余卡片也一样——一动一静放在一起，整屏看起来就在颤（见 _animDuration）。
           final dur = dragging != null ? Duration.zero : duration;
           return AnimatedPositioned(
             duration: dur,
-            curve: Curves.easeOutCubic,
+            curve: const Cubic(0.16, 1.04, 0.3, 1.0),
             left: pos.dx,
             top: pos.dy,
             // RepaintBoundary：拖一张卡片时其余卡片的图层可以直接复用，
             // 不必跟着整屏重绘。没有它，2560x1440 下每帧都要重画所有卡片，
             // 掉帧就表现为拖影。
-              child: RepaintBoundary(
-                child: AnimatedSize(
-                  // 同上：这行也被 `【临时定位C】` 掐成了 Duration.zero。
-                  // 原值是 `animations ? 280ms : Duration.zero`，恢复后
-                  // 「动画效果」开关才同时管到位移（260ms）和尺寸（280ms）。
-                  duration: settings.animations
-                      ? const Duration(milliseconds: 280)
-                      : Duration.zero,
-                  curve: Curves.easeOutCubic,
-                  alignment: Alignment.topLeft,
-                child: CardView(
-                  card: card,
-                  settings: settings,
-                  dataDir: dataDir,
-                  width: size.w,
-                  height: size.h,
-                  editing: editing,
-                  // 插件按尺寸自己排版（比如歌词卡按高度算能放几行），
-                  // 给它的必须是刨掉 CardView 内边距之后的真实可用尺寸，
-                  // 不然算出来的内容天生比卡片能装下的更高，底部溢出。
-                  child: buildPluginBody(
-                    card,
-                    Size(
-                      math.max(0, size.w - CardView.contentPadding.horizontal),
-                      math.max(0, size.h - CardView.contentPadding.vertical),
-                    ),
-                  ),
-                ),
-              ),
-            ),
+            child: child!,
           );
         },
       ),

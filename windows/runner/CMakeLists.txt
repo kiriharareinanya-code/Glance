@@ -9,7 +9,9 @@ project(runner LANGUAGES CXX)
 add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
   "desktop_capture.cpp"
+  "desktop_icons.cpp"
   "hit_region.cpp"
+  "tile_window.cpp"
   "view_window.cpp"
   "perf_monitor.cpp"
   "smtc.cpp"

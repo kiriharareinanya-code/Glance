@@ -1,21 +1,9 @@
 /// 内置组件：性能。
 ///
 /// 常驻的系统性能监视：CPU / 内存 / GPU / 磁盘各画一个**四分之三圆环
-/// 仪表**（环内放语义图标，占用率数字嵌在环底缺口里），网速是速率不是
-/// 占用率，保持文字行。每秒一次 MethodChannel 快照，**差分在原生侧算**
-/// （两次采样间的 CPU 时间、网卡字节与 PDH 计数器存在 PerfMonitor 实例
-/// 里），Dart 侧每次只拿一个轻量 map。
-///
-/// 空间策略：环径从卡片实际可用空间反解（高、宽两个约束取小），数字嵌
-/// 进缺口后仪表单元就是一个正方形，2×2 阵列基本铺满卡片。
-///
-/// 开销预算（「一切以成品的性能开销为重」）：
-///   - 原生：GetSystemTimes + GlobalMemoryStatusEx + GetIfTable2 +
-///     一次 PdhCollectQueryData，微秒级，无轮询线程；没放这张卡就是
-///     零开销
-///   - Dart：1Hz 定时器 + 一次通道往返 + 一次 renderWidget 局部重绘——
-///     和时钟磁贴同一节奏（时钟本来就每秒重绘）
-///   - 常驻 PDH 查询句柄惰性创建；GPU 无硬件/驱动异常时报 -1 显示「—」
+/// 仪表**（环心展示醒目百分比、上方可选语义图标、底部缺口嵌中文/英文标签），
+/// 底部配网速胶囊栏与高卡片内存容量明细。每秒一次 MethodChannel 快照，
+/// **差分在原生侧算**，Dart 侧仅做轻量布局与圆环平滑过渡。
 library;
 
 import 'dart:math' as math;
@@ -50,8 +38,6 @@ String perfFormatMem(double bytes) {
 }
 
 /// 四分之三圆环：缺口朝下，进度从左下（135°）顺时针 270° 到右下（45°）。
-/// 占用率数字落在缺口正中（缺口 45°-135°，数字四角只要不出内圈或探进
-/// 弧段就不会压线），环内放图标。
 class _GaugePainter extends CustomPainter {
   _GaugePainter({required this.frac, required this.track, required this.fill});
 
@@ -63,8 +49,9 @@ class _GaugePainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     const start = 135 * math.pi / 180;
     const sweep = 270 * math.pi / 180;
-    final stroke = size.shortestSide * 0.085;
+    final stroke = (size.shortestSide * 0.095).clamp(3.0, 12.0);
     final radius = (size.shortestSide - stroke) / 2 - 1;
+    if (radius <= 0) return;
     final rect =
         Rect.fromCircle(center: size.center(Offset.zero), radius: radius);
 
@@ -76,9 +63,8 @@ class _GaugePainter extends CustomPainter {
 
     canvas.drawArc(rect, start, sweep, false, paintOf(track));
     final f = frac.clamp(0.0, 1.0);
-    if (f > 0) {
-      // 进度极小时 rounded cap 会画成一整颗圆点，看起来像"空转有数"，
-      // 压到 0 就什么都不画。
+    if (f > 0.004) {
+      // 进度极小时 rounded cap 会画成一整颗圆点，压到极小时跳过绘制
       canvas.drawArc(rect, start, sweep * f, false, paintOf(fill));
     }
   }
@@ -88,9 +74,94 @@ class _GaugePainter extends CustomPainter {
       old.frac != frac || old.track != track || old.fill != fill;
 }
 
+/// 带平滑插值的仪表单元。
+class _PerfGauge extends StatelessWidget {
+  const _PerfGauge({
+    super.key,
+    required this.ring,
+    required this.label,
+    required this.pct,
+    required this.color,
+    required this.fg,
+    required this.animate,
+    required this.iconBuilder,
+  });
+
+  final double ring;
+  final String label;
+  final double pct;
+  final Color color;
+  final Color fg;
+  final bool animate;
+  final Widget Function(double iconSize) iconBuilder;
+
+  @override
+  Widget build(BuildContext context) {
+    final targetFrac =
+        pct < 0 ? 0.0 : (pct.round() / 100.0).clamp(0.0, 1.0);
+    final showIcon = ring >= 62;
+    final pctFontSize = (ring * (showIcon ? 0.23 : 0.25)).clamp(11.0, 28.0);
+    final labelFontSize = (ring * 0.165).clamp(9.0, 13.0);
+
+    return SizedBox(
+      width: ring,
+      height: ring,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: RepaintBoundary(
+              child: TweenAnimationBuilder<double>(
+                tween: Tween<double>(begin: 0.0, end: targetFrac),
+                duration:
+                    animate ? const Duration(milliseconds: 360) : Duration.zero,
+                curve: const Cubic(0.05, 0.7, 0.1, 1.0),
+                builder: (context, frac, _) => CustomPaint(
+                  painter: _GaugePainter(
+                    frac: frac,
+                    track: fg.withValues(alpha: 0.11),
+                    fill: color,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (showIcon)
+            Align(
+              alignment: const Alignment(0, -0.46),
+              child: iconBuilder(ring * 0.22),
+            ),
+          Align(
+            alignment: Alignment(0, showIcon ? 0.04 : -0.04),
+            child: Text(
+              pct < 0 ? '—' : '${pct.round()}%',
+              style: TextStyle(
+                fontSize: pctFontSize,
+                fontWeight: nodeWeight(800),
+                color: pct < 0 ? fg.withValues(alpha: 0.5) : color,
+                height: 1.0,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+          Align(
+            alignment: const Alignment(0, 0.80),
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: labelFontSize,
+                fontWeight: FontWeight.w600,
+                color: fg.withValues(alpha: 0.56),
+                height: 1.0,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// 显卡图标：PCIe 挡板 + 卡身 + 风扇环 + 散热孔（evenodd 挖洞）。
-/// Material 没有现成的显卡图标——developer_board 是芯片、developer_board
-/// 旁边那圈引脚容易跟 CPU 混，自己画一个 24×24 填充型的。
 class _GpuIconPainter extends CustomPainter {
   _GpuIconPainter({required this.color});
 
@@ -99,17 +170,12 @@ class _GpuIconPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final path = Path()..fillType = PathFillType.evenOdd;
-    // 挡板（左侧竖条，上沿高出卡身一截）
     path.addRect(const Rect.fromLTWH(2.5, 4, 2.5, 13.5));
-    // 卡身（圆角矩形）
     path.addRRect(RRect.fromRectAndRadius(
         const Rect.fromLTWH(6, 7, 16, 10), const Radius.circular(1.5)));
-    // 风扇（环：外圈内圈各一 oval，evenodd 挖出环形）
-    path.addOval(Rect.fromCircle(
-        center: const Offset(11.5, 12), radius: 3));
-    path.addOval(Rect.fromCircle(
-        center: const Offset(11.5, 12), radius: 1.3));
-    // 散热孔
+    path.addOval(Rect.fromCircle(center: const Offset(11.5, 12), radius: 3));
+    path.addOval(
+        Rect.fromCircle(center: const Offset(11.5, 12), radius: 1.3));
     path.addRect(const Rect.fromLTWH(15.5, 9.3, 5, 1.5));
     path.addRect(const Rect.fromLTWH(15.5, 12.2, 5, 1.5));
 
@@ -127,10 +193,16 @@ class PerfWidget extends BuiltinController {
   PerfWidget(super.ctx);
 
   String? _timer;
+  Record? _lastSig;
+  double _animCpu = -1;
+  double _animMem = -1;
+  double _animGpu = -1;
+  double _animDisk = -1;
 
-  /// 最近一次快照。通道失败时保留旧值——监控卡抖一下「—」比整卡空白好。
-  /// mount 时先垫一份全 -1 的占位快照：首拍数据回来前就有一帧可画
-  /// （组件库预览图也因此不是空卡），首拍到达后自然被真数据替换。
+  static bool _shouldAnimate(double prev, double next) =>
+      next >= 0 && (prev < 0 || (next - prev).abs() >= 3.0);
+
+  /// 最近一次快照。通道失败时保留旧值。
   Map<String, Object?>? _last = const {
     'cpu': -1.0,
     'gpu': -1.0,
@@ -144,162 +216,267 @@ class PerfWidget extends BuiltinController {
   @override
   void mount() {
     _draw();
-    _timer = ctx.interval(_tick, 1000);
+    _timer = ctx.interval(_tick, 2000);
     ctx.onCleanup(() => ctx.clearTimer(_timer!));
   }
 
   @override
-  void onSettingsChange() => _draw();
+  void onSettingsChange() {
+    _lastSig = null;
+    _draw();
+  }
+
+  @override
+  void onThemeChange() => _draw();
 
   Future<void> _tick() async {
     Map<String, Object?>? s;
     try {
       s = await NativeBridge.perfSnapshot();
     } catch (_) {
-      // 通道失败（极少，比如 shutdown 竞态）：下一秒自然重试
+      // 通道失败时下一轮自然重试
     }
     if (s != null) _last = s;
     _draw();
   }
 
   void _draw() {
-    ctx.renderWidget(Builder(builder: (context) {
-      final fg = DefaultTextStyle.of(context).style.color ?? Colors.white;
-      return _body(fg);
-    }));
-  }
-
-  Widget _body(Color fg) {
     final s = _last!;
     final cpu = (s['cpu'] as num?)?.toDouble() ?? -1;
     final gpu = (s['gpu'] as num?)?.toDouble() ?? -1;
     final disk = (s['disk'] as num?)?.toDouble() ?? -1;
     final memUsed = (s['memUsed'] as num?)?.toDouble() ?? 0;
     final memTotal = (s['memTotal'] as num?)?.toDouble() ?? 0;
+    final memPct = memTotal > 0 ? (memUsed / memTotal * 100) : -1.0;
+    final down = (s['down'] as num?)?.toDouble();
+    final up = (s['up'] as num?)?.toDouble();
+    final showNet = ctx.settings['net'] != false;
+
+    final sig = (
+      cpu.round(),
+      gpu.round(),
+      disk.round(),
+      memPct.round(),
+      perfFormatMem(memUsed),
+      perfFormatMem(memTotal),
+      showNet ? perfFormatSpeed(down) : '',
+      showNet ? perfFormatSpeed(up) : '',
+      ctx.themeAccent,
+      ctx.size,
+      ctx.animate,
+    );
+    if (sig == _lastSig) return;
+    _lastSig = sig;
+
+    final animCpu = ctx.animate && _shouldAnimate(_animCpu, cpu);
+    final animMem = ctx.animate && _shouldAnimate(_animMem, memPct);
+    final animGpu = ctx.animate && _shouldAnimate(_animGpu, gpu);
+    final animDisk = ctx.animate && _shouldAnimate(_animDisk, disk);
+    if (animCpu || (_animCpu < 0 && cpu >= 0)) _animCpu = cpu;
+    if (animMem || (_animMem < 0 && memPct >= 0)) _animMem = memPct;
+    if (animGpu || (_animGpu < 0 && gpu >= 0)) _animGpu = gpu;
+    if (animDisk || (_animDisk < 0 && disk >= 0)) _animDisk = disk;
+
+    ctx.renderWidget(Builder(builder: (context) {
+      final fg = DefaultTextStyle.of(context).style.color ?? Colors.white;
+      return _body(fg, animCpu, animMem, animGpu, animDisk);
+    }));
+  }
+
+  static Color _loadColor(double pct, Color accent, Color fg) {
+    if (pct < 0) return fg.withValues(alpha: 0.45);
+    if (pct >= 90) return const Color(0xFFFF7A6B);
+    if (pct >= 70) return const Color(0xFFFFB74D);
+    return accent;
+  }
+
+  Widget _body(
+    Color fg,
+    bool animCpu,
+    bool animMem,
+    bool animGpu,
+    bool animDisk,
+  ) {
+    final s = _last!;
+    final cpu = (s['cpu'] as num?)?.toDouble() ?? -1;
+    final gpu = (s['gpu'] as num?)?.toDouble() ?? -1;
+    final disk = (s['disk'] as num?)?.toDouble() ?? -1;
+    final memUsed = (s['memUsed'] as num?)?.toDouble() ?? 0;
+    final memTotal = (s['memTotal'] as num?)?.toDouble() ?? 0;
+    final memPct = memTotal > 0 ? (memUsed / memTotal * 100) : -1.0;
     final down = (s['down'] as num?)?.toDouble();
     final up = (s['up'] as num?)?.toDouble();
 
-    // 跟"莫奈取色"联动的强调色（与时钟磁贴同一手法）。
-    // 占用率满载转暖红——监视卡要让人扫一眼就知道"不对劲"。
     final accent = nodeColor(ctx.themeAccent ?? '#7CC7FF');
-    final hot = const Color(0xFFFF7A6B);
-    final narrow = ctx.size.width < 210;
-    final tall = ctx.grid.rows >= 3;
-    // 2x2 与 3x3 放得下 2×2 仪表阵；3x2/4x2 用一排四个
-    final twoCol = narrow || tall;
     final showNet = ctx.settings['net'] != false;
 
-    // 环径自适应：数字嵌进缺口后，仪表单元就是一个正方形，高、宽两个
-    // 约束取小，尽量铺满卡片。ctx.size 为 0（预览/异常环境）兜底 80。
-    final availW = math.max(80.0, ctx.size.width - 16);
-    final availH = math.max(80.0, ctx.size.height - 12);
-    final netChrome = showNet ? 16.0 + 6 : 0.0; // 网速行 + 与仪表的间距
-    double ring;
-    if (twoCol) {
-      ring = math.min((availH - netChrome - 6) / 2, (availW - 12) / 2);
-    } else {
-      ring = math.min(availH - netChrome - 6, (availW - 24) / 4);
-    }
-    ring = ring.clamp(40.0, 150.0);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final rawW = constraints.hasBoundedWidth && constraints.maxWidth > 0
+            ? constraints.maxWidth
+            : (ctx.size.width > 0 ? ctx.size.width : 240.0);
+        final rawH = constraints.hasBoundedHeight && constraints.maxHeight > 0
+            ? constraints.maxHeight
+            : (ctx.size.height > 0 ? ctx.size.height : 160.0);
 
-    // ---- 圆环仪表单元：图标在环心偏上，占用率嵌在底部缺口 ----
-    // [icon] 按环径自绘（Material 字体图标或自绘路径都行）。
-    Widget gauge(Widget Function(double iconSize) icon, double pct,
-        Color color) {
-      return SizedBox(
-        width: ring,
-        height: ring,
-        child: Stack(children: [
-          Positioned.fill(
-            child: CustomPaint(
-              painter: _GaugePainter(
-                frac: pct < 0 ? 0 : pct / 100,
-                track: fg.withValues(alpha: 0.12),
-                fill: color,
+        final isWide = rawW >= 230 && rawH < rawW * 0.82;
+        final showMemDetail = rawH >= 220 && memTotal > 0;
+
+        final availW = math.max(80.0, rawW - 4);
+        final availH = math.max(80.0, rawH - 4);
+        final netChrome = showNet ? 28.0 : 0.0;
+        final memChrome = showMemDetail ? 20.0 : 0.0;
+        final gridH = math.max(44.0, availH - netChrome - memChrome);
+
+        final double ring = (isWide
+                ? math.min(gridH - 2, (availW - 24) / 4)
+                : math.min((gridH - 8) / 2, (availW - 12) / 2))
+            .clamp(38.0, 148.0);
+
+        final iconColor = fg.withValues(alpha: 0.46);
+        final gauges = [
+          _PerfGauge(
+            key: const ValueKey('CPU'),
+            ring: ring,
+            label: 'CPU',
+            pct: cpu,
+            color: _loadColor(cpu, accent, fg),
+            fg: fg,
+            animate: animCpu,
+            iconBuilder: (sz) =>
+                Icon(Icons.memory_rounded, size: sz, color: iconColor),
+          ),
+          _PerfGauge(
+            key: const ValueKey('内存'),
+            ring: ring,
+            label: '内存',
+            pct: memPct,
+            color: _loadColor(memPct, accent, fg),
+            fg: fg,
+            animate: animMem,
+            iconBuilder: (sz) =>
+                Icon(Icons.view_module_rounded, size: sz, color: iconColor),
+          ),
+          _PerfGauge(
+            key: const ValueKey('GPU'),
+            ring: ring,
+            label: 'GPU',
+            pct: gpu,
+            color: _loadColor(gpu, accent, fg),
+            fg: fg,
+            animate: animGpu,
+            iconBuilder: (sz) => CustomPaint(
+              size: Size.square(sz),
+              painter: _GpuIconPainter(color: iconColor),
+            ),
+          ),
+          _PerfGauge(
+            key: const ValueKey('磁盘'),
+            ring: ring,
+            label: '磁盘',
+            pct: disk,
+            color: _loadColor(disk, accent, fg),
+            fg: fg,
+            animate: animDisk,
+            iconBuilder: (sz) =>
+                Icon(Icons.storage_rounded, size: sz, color: iconColor),
+          ),
+        ];
+
+        final Widget grid = isWide
+            ? Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: gauges,
+              )
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [gauges[0], gauges[1]],
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [gauges[2], gauges[3]],
+                  ),
+                ],
+              );
+
+        final children = <Widget>[grid];
+
+        if (showMemDetail) {
+          children.add(
+            Text(
+              '内存 ${perfFormatMem(memUsed)} / ${perfFormatMem(memTotal)}',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w500,
+                color: fg.withValues(alpha: 0.52),
+                height: 1.0,
+                fontFeatures: const [FontFeature.tabularFigures()],
               ),
             ),
-          ),
-          Align(
-            alignment: const Alignment(0, -0.15),
-            child: icon(ring * 0.32),
-          ),
-          Align(
-            alignment: const Alignment(0, 0.64),
-            child: Text(
-              pct < 0 ? '—' : '${pct.round()}%',
-              style: TextStyle(
-                  fontSize: (ring * 0.22).clamp(11.0, 32.0),
-                  fontWeight: nodeWeight(800),
-                  color: pct < 0 ? fg.withValues(alpha: 0.6) : color,
-                  height: 1.0,
-                  fontFeatures: const [FontFeature.tabularFigures()]),
+          );
+        }
+
+        if (showNet) {
+          children.add(
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+              decoration: BoxDecoration(
+                color: fg.withValues(alpha: 0.07),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.south_rounded, size: 12, color: accent),
+                    const SizedBox(width: 2),
+                    Text(
+                      perfFormatSpeed(down),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: nodeWeight(600),
+                        color: fg,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Icon(
+                      Icons.north_rounded,
+                      size: 12,
+                      color: fg.withValues(alpha: 0.48),
+                    ),
+                    const SizedBox(width: 2),
+                    Text(
+                      perfFormatSpeed(up),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: nodeWeight(600),
+                        color: fg,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: withGaps(children, 6),
             ),
           ),
-        ]),
-      );
-    }
-
-    // ---- 网速行（速率不是占用率，不做圆环）----
-    Widget netRow = Row(mainAxisSize: MainAxisSize.min, children: [
-      Icon(Icons.south_rounded, size: 13, color: fg.withValues(alpha: 0.45)),
-      Text(perfFormatSpeed(down),
-          style: TextStyle(
-              fontSize: 12,
-              fontWeight: nodeWeight(600),
-              color: fg,
-              fontFeatures: const [FontFeature.tabularFigures()])),
-      const SizedBox(width: 8),
-      Icon(Icons.north_rounded, size: 13, color: fg.withValues(alpha: 0.45)),
-      Text(perfFormatSpeed(up),
-          style: TextStyle(
-              fontSize: 12,
-              fontWeight: nodeWeight(600),
-              color: fg,
-              fontFeatures: const [FontFeature.tabularFigures()])),
-    ]);
-
-    // ---- 排版：CPU / 内存 / GPU / 磁盘四个仪表 + 网速 ----
-    // spaceBetween：圆环往左右两边贴（用户指定），中间留白。
-    final iconColor = fg.withValues(alpha: 0.55);
-    final gauges = [
-      gauge((s) => Icon(Icons.memory_rounded, size: s, color: iconColor),
-          cpu, cpu >= 90 ? hot : accent),
-      gauge(
-          (s) => Icon(Icons.dns_rounded, size: s, color: iconColor),
-          memTotal > 0 ? memUsed / memTotal * 100 : -1,
-          accent),
-      gauge(
-          (s) =>
-              CustomPaint(size: Size.square(s), painter: _GpuIconPainter(color: iconColor)),
-          gpu,
-          gpu >= 90 ? hot : accent),
-      gauge((s) => Icon(Icons.storage_rounded, size: s, color: iconColor),
-          disk, disk >= 90 ? hot : accent),
-    ];
-    Widget grid = twoCol
-        ? Column(mainAxisSize: MainAxisSize.min, children: [
-            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [gauges[0], gauges[1]]),
-            const SizedBox(height: 6),
-            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [gauges[2], gauges[3]]),
-          ])
-        : Row(mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: gauges);
-
-    final children = <Widget>[grid];
-    if (showNet) {
-      children.add(Center(child: netRow));
-    }
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-      child: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: withGaps(children, 6),
-        ),
-      ),
+        );
+      },
     );
   }
 }

@@ -16,20 +16,28 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import '../core/logger.dart';
 import '../core/paths.dart';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart' show Color, ColorScheme, MemoryImage, Brightness;
+import 'package:flutter/material.dart' show Color;
 import 'package:path/path.dart' as p;
 
 import '../native/native_bridge.dart';
+import 'monet.dart';
 
 class Wallpaper {
-  /// 预模糊后的图，尺寸为屏幕逻辑尺寸的 [scale] 倍
+  /// 预模糊后的图，尺寸为屏幕逻辑尺寸的 [scale] 倍（长边超上限时等比再缩）
   static final ValueNotifier<ui.Image?> image = ValueNotifier(null);
+
+  /// 未模糊的清晰壁纸图（按 cover 铺满屏幕），供液态玻璃边缘高折射采样使用。
+  static final ValueNotifier<ui.Image?> sharpImage = ValueNotifier(null);
+
+  /// [image] 对应的虚拟屏逻辑尺寸，供切片绘制换算真实缩放比例（避免长边限幅后坐标错位）。
+  static ui.Size imageLogicalSize = ui.Size.zero;
 
   /// 相对屏幕逻辑尺寸的缩放。模糊本来就丢细节，半分辨率足够，且省一半显存。
   ///
@@ -57,11 +65,81 @@ class Wallpaper {
   /// 亮壁纸用深字、暗壁纸用浅字，保证可读性。
   static final ValueNotifier<double> brightness = ValueNotifier(0.5);
 
+  static Float32List? _lumaGrid;
+  static int _lumaW = 0;
+  static int _lumaH = 0;
+  static ui.Size _screenLogical = ui.Size.zero;
+
+  /// 按屏幕逻辑矩形采样壁纸局部亮度均值与标准差（用于分割/双色调壁纸的每张卡片独立判断）。
+  /// 网格尚未生成或屏幕尺寸无效时返回 null，调用方回退到全局平均 [brightness]。
+  static ({double mean, double stdDev})? localLuminance(
+      ui.Rect cardScreenRect) {
+    final grid = _lumaGrid;
+    final gw = _lumaW;
+    final gh = _lumaH;
+    final sw = _screenLogical.width;
+    final sh = _screenLogical.height;
+    if (grid == null || gw <= 0 || gh <= 0 || sw <= 0 || sh <= 0) return null;
+
+    final gwf = gw.toDouble();
+    final ghf = gh.toDouble();
+    // 与 _blur 相同的 cover 映射：网格按比例放大铺满屏幕后居中对齐
+    final s = (sw / gwf) > (sh / ghf) ? (sw / gwf) : (sh / ghf);
+    final dx = (sw - gwf * s) / 2;
+    final dy = (sh - ghf * s) / 2;
+    final x0 = ((cardScreenRect.left - dx) / s).floor().clamp(0, gw - 1);
+    final x1 = ((cardScreenRect.right - dx) / s).ceil().clamp(x0 + 1, gw);
+    final y0 = ((cardScreenRect.top - dy) / s).floor().clamp(0, gh - 1);
+    final y1 = ((cardScreenRect.bottom - dy) / s).ceil().clamp(y0 + 1, gh);
+
+    double sum = 0;
+    double sumSq = 0;
+    var count = 0;
+    for (var y = y0; y < y1; y++) {
+      final row = y * gw;
+      for (var x = x0; x < x1; x++) {
+        final v = grid[row + x];
+        sum += v;
+        sumSq += v * v;
+        count++;
+      }
+    }
+    if (count == 0) return null;
+    final mean = sum / count;
+    final variance = math.max(0.0, sumSq / count - mean * mean);
+    return (mean: mean, stdDev: math.sqrt(variance));
+  }
+
+  @visibleForTesting
+  static void debugSetLumaGrid({
+    required List<double> grid,
+    required int width,
+    required int height,
+    required ui.Size screenLogical,
+  }) {
+    assert(grid.length == width * height);
+    _lumaGrid = Float32List.fromList(grid);
+    _lumaW = width;
+    _lumaH = height;
+    _screenLogical = screenLogical;
+  }
+
+  @visibleForTesting
+  static void debugClearLumaGrid() {
+    _lumaGrid = null;
+    _lumaW = 0;
+    _lumaH = 0;
+    _screenLogical = ui.Size.zero;
+  }
+
   /// 从壁纸算出来的代表色（"莫奈取色"）。算法跟 Android 12 Material You
   /// 同源——Flutter 的 `ColorScheme.fromImageProvider` 内部就是用
   /// material_color_utilities 对图片做量化取色，不是另起一套。
   /// null 表示还没算出来（刚启动、或者这次刷新取色失败），用的人自己兜底。
   static final ValueNotifier<Color?> dominantColor = ValueNotifier(null);
+
+  /// 保留壁纸真实彩度的主色种子，供控制面板动态主题使用。
+  static final ValueNotifier<Color?> dominantSeed = ValueNotifier(null);
 
   /// 配 [dominantColor] 用的前景色（对应 Material You 的 onPrimary）：
   /// 算法已经保证跟 [dominantColor] 有足够对比度，不用再另外套
@@ -69,11 +147,22 @@ class Wallpaper {
   static final ValueNotifier<Color?> dominantForeground = ValueNotifier(null);
 
   /// 取色给出的候选色（primary / secondary / tertiary / container / tint）。
-  ///
-  /// Material You 算出来的是一个**配色方案**而不是唯一正确答案，哪个更合
-  /// 眼缘因壁纸而异。与其我们替用户定，不如摆到面板上让他挑。
   static final ValueNotifier<List<Color>> palette =
       ValueNotifier(const <Color>[]);
+
+  /// 5 套完整莫奈语义配色（底色 + 强调色 + 前景色 + 边框）。
+  static final ValueNotifier<List<MonetThemeSet>> themeSets =
+      ValueNotifier(const <MonetThemeSet>[]);
+
+  /// 按用户选中的索引返回当前激活的完整配色方案。
+  static MonetThemeSet? activeThemeSet(int paletteIndex) {
+    final sets = themeSets.value;
+    if (sets.isEmpty) return null;
+    if (paletteIndex >= 0 && paletteIndex < sets.length) {
+      return sets[paletteIndex];
+    }
+    return sets.first;
+  }
 
   // ---- 取色结果缓存 ----
   //
@@ -82,6 +171,7 @@ class Wallpaper {
   // 直接用上次的颜色，跳过 PNG 编码与 Material You 量化（那两步才是
   // "打开开关要等十几秒"的主因）。
   static const String _cacheFileName = 'wallpaper_color.json';
+  static const int _cacheVersion = 9;
   static String? _cacheFingerprint;
   static Map<String, Object?>? _cache;
   static bool _cacheLoaded = false;
@@ -113,7 +203,7 @@ class Wallpaper {
       final f = _cacheFile;
       if (!f.existsSync()) return;
       final j = jsonDecode(f.readAsStringSync());
-      if (j is Map<String, dynamic>) {
+      if (j is Map<String, dynamic> && j['v'] == _cacheVersion) {
         _cacheFingerprint = j['fp'] as String?;
         _cache = j;
       }
@@ -128,6 +218,8 @@ class Wallpaper {
     if (c == null) return;
     final p1 = c['primary'];
     if (p1 is int) dominantColor.value = Color(p1);
+    final s1 = c['seed'];
+    if (s1 is int) dominantSeed.value = Color(s1);
     final fg = c['fg'];
     if (fg is int) dominantForeground.value = Color(fg);
     final pal = c['palette'];
@@ -137,15 +229,24 @@ class Wallpaper {
           if (v is int) Color(v),
       ];
     }
+    final rawSets = c['sets'];
+    if (rawSets is List) {
+      themeSets.value = [
+        for (final item in rawSets) ?MonetThemeSet.fromJson(item),
+      ];
+    }
   }
 
   static void _saveCache(String fingerprint) {
     _cacheFingerprint = fingerprint;
     final data = <String, Object?>{
+      'v': _cacheVersion,
       'fp': fingerprint,
       'primary': dominantColor.value?.toARGB32(),
+      'seed': dominantSeed.value?.toARGB32(),
       'fg': dominantForeground.value?.toARGB32(),
       'palette': [for (final c in palette.value) c.toARGB32()],
+      'sets': [for (final s in themeSets.value) s.toJson()],
     };
     _cache = data;
     try {
@@ -194,9 +295,20 @@ class Wallpaper {
       }
       if (w <= 0 || h <= 0) return;
 
+      const kMaxSharpEdge = 1920.0;
+      var sharpW = screenLogical.width.round();
+      var sharpH = screenLogical.height.round();
+      final sharpLongest = sharpW > sharpH ? sharpW : sharpH;
+      if (sharpLongest > kMaxSharpEdge) {
+        final ks = kMaxSharpEdge / sharpLongest;
+        sharpW = (sharpW * ks).round();
+        sharpH = (sharpH * ks).round();
+      }
+      if (sharpW <= 0 || sharpH <= 0) return;
+
       final swCap = Stopwatch()..start();
       var from = '壁纸文件';
-      src = await _decodeWallpaperFile(w);
+      src = await _decodeWallpaperFile(sharpW);
       if (src == null) {
         from = '桌面捕获';
         src = await _captureDesktop(w, h);
@@ -212,18 +324,20 @@ class Wallpaper {
       }
 
       final swBlur = Stopwatch()..start();
+      final sharp = await _blur(src, sharpW, sharpH, 0.0, 1.0);
       final blurred = await _blur(src, w, h, sigma, saturation);
       swBlur.stop();
       lastBlurMs = swBlur.elapsedMilliseconds;
-      // 源位图用完即弃。不能放在 _blur 之后顺队写：_blur 一抛异常这行
-      // 就跳过了，动态壁纸下每秒 2.4MB 的位图会一直攒着——所以这里有
-      // 兜底 dispose（正常路径已 dispose 过，二次 dispose 是安全的空操作）
-      src.dispose();
 
+      imageLogicalSize = screenLogical;
+      sharpImage.value?.dispose();
+      sharpImage.value = sharp;
       image.value?.dispose();
       image.value = blurred;
       source.value = from;
-      await _updateDerived(blurred);
+      // 使用原始未模糊、未去饱和的 src 做亮度统计与莫奈取色，避免云母去饱和导致色相发灰
+      await _updateDerived(src, screenLogical: screenLogical);
+      src.dispose();
       // 动态壁纸下这条会按刷新间隔反复打，归 debug：默认级别看不到，
       // 需要时用 --verbose 打开
       Log.d('wallpaper', '来源=$from '
@@ -240,36 +354,61 @@ class Wallpaper {
     }
   }
 
+  /// 纯色模式下仅做一次壁纸取色（不产生模糊背景图）。
+  static Future<void> refreshColorsOnly() async {
+    if (_busy || !colorExtraction) return;
+    _busy = true;
+    ui.Image? src;
+    try {
+      src = await _decodeWallpaperFile(256) ?? await _captureDesktop(256, 144);
+      if (src == null) return;
+      await _updateDerived(src);
+      src.dispose();
+    } catch (e) {
+      Log.w('wallpaper', '纯色模式取色失败: $e');
+      try {
+        src?.dispose();
+      } catch (_) {}
+    } finally {
+      _busy = false;
+    }
+  }
+
   static const int _thumbSide = 112;
 
-  /// 亮度统计和莫奈取色都从同一张缩略图上算。
-  ///
-  /// 这两件事以前各自回读一次**全分辨率**图：亮度走 `toByteData()`
-  /// （1280x720 就是 3.7MB 的 GPU→CPU 回读），取色更浪费——先把整张图
-  /// PNG 编码一遍再让 `MemoryImage` 解码回来，而 fromImageProvider 拿到
-  /// 之后第一件事就是缩到 112，前面那一整轮编解码全是白干的。
-  ///
-  /// 两者要的都只是"整体色彩分布"，全分辨率没有意义。现在缩一次、回读
-  /// 一次，两边共用：回读量从 3.7MB 降到几十 KB，全图 PNG 编解码整个消失。
-  static Future<void> _updateDerived(ui.Image src) async {
+  /// 亮度统计和莫奈取色都从同一张原始壁纸缩略图上算（单次回读 rawRgba，无 PNG 编解码）。
+  static Future<void> _updateDerived(ui.Image src,
+      {ui.Size? screenLogical}) async {
     ui.Image? thumb;
     try {
       thumb = await _thumbnail(src, _thumbSide);
-      final data = await thumb.toByteData();
-      if (data != null) brightness.value = _avgBrightness(data);
+      final data = await thumb.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (data == null) return;
+      if (screenLogical != null && !screenLogical.isEmpty) {
+        _screenLogical = screenLogical;
+      }
+      final avgLum = _recordLumaGridAndAvg(data, thumb.width, thumb.height);
+      brightness.value = avgLum;
       // 两个取色开关都关着时，算出来的颜色没有任何人读，直接省掉整段
       if (colorExtraction) {
         _ensureCacheLoaded();
         // 指纹复用上面那次 toByteData 回读，不额外花开销
-        final fp = data == null ? null : _fingerprintOf(data);
-        if (fp != null && fp.isNotEmpty && fp == _cacheFingerprint) {
+        final fp = _fingerprintOf(data);
+        if (fp.isNotEmpty && fp == _cacheFingerprint) {
           _applyCached();
           Log.i('wallpaper', '取色命中缓存（壁纸未换）→ '
               '#${(dominantColor.value?.toARGB32() ?? 0).toRadixString(16).padLeft(8, '0')}');
         } else {
           try {
-            await _updateDominantColor(thumb);
-            if (fp != null && fp.isNotEmpty) _saveCache(fp);
+            final bytes = data.buffer
+                .asUint8List(data.offsetInBytes, data.lengthInBytes);
+            final pal = await Monet.extractFromRgba(bytes, avgBrightness: avgLum);
+            themeSets.value = pal.sets;
+            dominantColor.value = pal.primary;
+            dominantSeed.value = pal.seed;
+            dominantForeground.value = pal.foreground;
+            palette.value = pal.swatches;
+            if (fp.isNotEmpty) _saveCache(fp);
           } catch (e) {
             Log.w('wallpaper', '取色抛异常: $e');
           }
@@ -304,42 +443,6 @@ class Wallpaper {
     final out = await picture.toImage(w, h);
     picture.dispose();
     return out;
-  }
-
-  /// "莫奈取色"：从缩略图里算一个代表色，写进 [dominantColor]。
-  ///
-  /// `ColorScheme.fromImageProvider` 只吃 `ImageProvider`，不吃现成的
-  /// `ui.Image`，所以仍要编码一次 PNG 包成 `MemoryImage`——但传进来的
-  /// 已经是 112 像素的缩略图，这次编解码的量可以忽略。取色失败（比如
-  /// 极端尺寸/全透明图）就保留旧值，不拿 null 覆盖一个原本能用的颜色。
-  static Future<void> _updateDominantColor(ui.Image img) async {
-    try {
-      final bytes = await img.toByteData(format: ui.ImageByteFormat.png);
-      if (bytes == null) return;
-      // 【通透】取色的明暗跟着壁纸走，不再写死 light。
-      //
-      // ColorScheme 的 primary 是"配在某种底色上好看"的角色色：light 方案给
-      // **深色** primary（配白底用），dark 方案给**亮色** primary。而卡片底色
-      // 通常偏深（用户手选的多是深灰），套 light 的深色 primary 就是"深上加
-      // 深"，看着闷、不透。按壁纸平均亮度选方案，深壁纸就能取到亮一点的色。
-      final scheme = await ColorScheme.fromImageProvider(
-        provider: MemoryImage(bytes.buffer.asUint8List()),
-        brightness:
-            brightness.value < 0.45 ? Brightness.dark : Brightness.light,
-      );
-      dominantColor.value = scheme.primary;
-      dominantForeground.value = scheme.onPrimary;
-      // 候选色摆到面板上让用户挑
-      palette.value = <Color>[
-        scheme.primary,
-        scheme.secondary,
-        scheme.tertiary,
-        scheme.primaryContainer,
-        scheme.surfaceTint,
-      ];
-    } catch (e) {
-      Log.w('wallpaper', '取色失败: $e');
-    }
   }
 
   /// 按间隔持续刷新（动态壁纸用）。[ms] 为 0 时只刷一次。
@@ -486,23 +589,30 @@ class Wallpaper {
       ui.Image src, int w, int h, double sigma, double saturation) async {
     final recorder = ui.PictureRecorder();
     final canvas = ui.Canvas(recorder);
-    final paint = ui.Paint()
-      ..imageFilter = ui.ImageFilter.blur(
+    final paint = ui.Paint()..filterQuality = ui.FilterQuality.medium;
+    if (sigma > 0.01) {
+      paint.imageFilter = ui.ImageFilter.blur(
           sigmaX: sigma * scale,
           sigmaY: sigma * scale,
           tileMode: ui.TileMode.clamp);
+    }
     if (saturation < 0.999) {
       paint.colorFilter = ui.ColorFilter.matrix(_saturationMatrix(saturation));
     }
 
-    // 按 cover 铺满，避免源图比例与屏幕不一致时留边
+    // 按 cover 铺满，避免源图比例与屏幕不一致时留边。
+    // Windows 10/11 默认填充（WallpaperStyle=10）在壁纸比屏幕更“高”时
+    // （如 16:10 默认壁纸 3840x2400 铺到 16:9 屏幕 2560x1440）采用上 1/3、
+    // 下 2/3 裁剪，而非 50/50 居中；水平方向保持居中。
     final sw = src.width.toDouble(), sh = src.height.toDouble();
     final s = (w / sw) > (h / sh) ? (w / sw) : (h / sh);
     final dw = sw * s, dh = sh * s;
+    final dx = (w - dw) / 2;
+    final dy = dh > h ? (h - dh) / 3 : (h - dh) / 2;
     canvas.drawImageRect(
       src,
       ui.Rect.fromLTWH(0, 0, sw, sh),
-      ui.Rect.fromLTWH((w - dw) / 2, (h - dh) / 2, dw, dh),
+      ui.Rect.fromLTWH(dx, dy, dw, dh),
       paint,
     );
 
@@ -512,27 +622,31 @@ class Wallpaper {
     return out;
   }
 
-  /// 平均亮度（Rec.709 加权）。传进来的是 [_updateDerived] 已经回读好的
-  /// 缩略图像素，这里不再自己回读全图。
+  /// 平均亮度（Rec.709 加权）与局部亮度网格。传进来的是 [_updateDerived] 已经
+  /// 回读好的缩略图像素，单遍同时填好局部采样网格与整图均值。
   ///
-  /// 结果**量化到 0.01**。这个值只用来判断"底子是明是暗"以及当一个混合
-  /// 权重，千分位的抖动没有任何视觉意义；但它是个 ValueNotifier，值一变
-  /// 就通知，而 card_view 的 AnimatedBuilder 监听着它——动态壁纸下每帧
-  /// 那点浮动会让**所有卡片**跟着重建一次。量化之后绝大多数帧和上一帧
-  /// 完全相同，ValueNotifier 直接不通知，这些白重建就没了。
-  static double _avgBrightness(ByteData data) {
+  /// 均值**量化到 0.01**（原因见 [brightness] 监听防抖说明），而 [_lumaGrid]
+  /// 保留原始浮点数以便按卡片矩形精确统计局部均值与标准差。
+  static double _recordLumaGridAndAvg(ByteData data, int w, int h) {
     final bytes =
         data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+    final total = w * h;
+    if (total <= 0 || bytes.length < total * 4) return 0.5;
+    final grid = Float32List(total);
     double sum = 0;
-    var n = 0;
     // 缩略图本来就只有一万来个像素，逐像素统计即可，不用再跳采样
-    for (var i = 0; i + 2 < bytes.length; i += 4) {
-      sum += (0.2126 * bytes[i] + 0.7152 * bytes[i + 1] +
-              0.0722 * bytes[i + 2]) /
+    for (var i = 0; i < total; i++) {
+      final off = i * 4;
+      final luma = (0.2126 * bytes[off] +
+              0.7152 * bytes[off + 1] +
+              0.0722 * bytes[off + 2]) /
           255;
-      n++;
+      grid[i] = luma;
+      sum += luma;
     }
-    if (n == 0) return 0.5;
-    return ((sum / n) * 100).round() / 100;
+    _lumaGrid = grid;
+    _lumaW = w;
+    _lumaH = h;
+    return ((sum / total) * 100).round() / 100;
   }
 }

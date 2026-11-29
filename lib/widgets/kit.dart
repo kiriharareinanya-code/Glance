@@ -101,6 +101,8 @@ IconData iconDataFor(String? name) => switch (name) {
       'settings' => Icons.settings,
       // 性能磁贴：仪表盘语义
       'speed' => Icons.speed_rounded,
+      'event' => Icons.event_available_rounded,
+      'timer' => Icons.timer_outlined,
       // 媒体控制
       'play' => Icons.play_arrow_rounded,
       'pause' => Icons.pause_rounded,
@@ -364,14 +366,14 @@ class _FlipSwapState extends State<FlipSwap>
     return AnimatedBuilder(
       animation: _ctrl,
       builder: (context, _) {
-        final t = Curves.easeInOutCubic.transform(_ctrl.value);
+        final t = const Cubic(0.65, 0.0, 0.35, 1.0).transform(_ctrl.value);
         // t=0 → 前脸静止（0°），t=1 → 后脸静止（0°）
-        // 前脸：0→π 旋转（翻倒），后脸：-π→0 旋转（翻正）
+        // 前脸：0→π/2 翻过去，后脸：-π/2→0 翻出来
         final frontAngle = t * _pi;
         final backAngle = t * _pi - _pi;
-        // opacity 跟着角度走：接近侧视（π/2）时最透明
-        final frontOpacity = (1.0 - t).clamp(0.0, 1.0);
-        final backOpacity = t.clamp(0.0, 1.0);
+        // opacity 跟着角度走：接近侧视（π/2）时淡出到 0，切换更自然
+        final frontOpacity = (1.0 - t * 2.0).clamp(0.0, 1.0);
+        final backOpacity = ((t - 0.5) * 2.0).clamp(0.0, 1.0);
         return Stack(
           children: [
             // 前脸：t<0.5 时可见，t>=0.5 时隐藏
@@ -380,7 +382,7 @@ class _FlipSwapState extends State<FlipSwap>
                 // 外层边界只管"脏在哪"：矩阵每帧都变，脏标记会一路冒到外面
                 // 那张卡的重绘边界上去。
                 child: Transform(
-                  alignment: Alignment.bottomCenter,
+                  alignment: Alignment.center,
                   transform: Matrix4.identity()
                     ..setEntry(3, 2, 0.0012)
                     ..rotateX(frontAngle),
@@ -398,7 +400,7 @@ class _FlipSwapState extends State<FlipSwap>
             if (t >= 0.5)
               RepaintBoundary(
                 child: Transform(
-                  alignment: Alignment.bottomCenter,
+                  alignment: Alignment.center,
                   transform: Matrix4.identity()
                     ..setEntry(3, 2, 0.0012)
                     ..rotateX(backAngle),
@@ -463,15 +465,19 @@ class _TapFeedbackState extends State<TapFeedback> {
       child: AnimatedScale(
         scale: pressed ? 0.96 : 1.0,
         duration: widget.animate
-            ? const Duration(milliseconds: 130)
+            ? Duration(milliseconds: pressed ? 110 : 260)
             : Duration.zero,
-        curve: Curves.easeOutCubic,
+        curve: pressed
+            ? Curves.easeOutQuad
+            : const Cubic(0.18, 1.24, 0.32, 1.0),
         child: AnimatedOpacity(
           opacity: pressed ? 0.8 : 1.0,
           duration: widget.animate
-              ? const Duration(milliseconds: 130)
+              ? Duration(milliseconds: pressed ? 110 : 260)
               : Duration.zero,
-          curve: Curves.easeOutCubic,
+          curve: pressed
+              ? Curves.easeOutQuad
+              : const Cubic(0.05, 0.7, 0.1, 1.0),
           child: widget.child,
         ),
       ),
@@ -521,23 +527,25 @@ class _HoverIconBtnState extends State<HoverIconBtn> {
 
   @override
   Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      child: TapFeedback(
-        animate: widget.animate,
-        onTap: widget.onTap,
-        child: SizedBox(
-          width: widget.hitW ?? widget.size + 12,
-          height: widget.hitH ?? widget.size + 6,
-          child: Center(
-            child: NodeIcon(
-              name: widget.icon,
-              size: widget.size,
-              color: widget.color
-                  .withValues(alpha: _hover ? widget.hoverAlpha : widget.idleAlpha),
-              animate: widget.animate,
+    return RepaintBoundary(
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        child: TapFeedback(
+          animate: widget.animate,
+          onTap: widget.onTap,
+          child: SizedBox(
+            width: widget.hitW ?? widget.size + 12,
+            height: widget.hitH ?? widget.size + 6,
+            child: Center(
+              child: NodeIcon(
+                name: widget.icon,
+                size: widget.size,
+                color: widget.color
+                    .withValues(alpha: _hover ? widget.hoverAlpha : widget.idleAlpha),
+                animate: widget.animate,
+              ),
             ),
           ),
         ),

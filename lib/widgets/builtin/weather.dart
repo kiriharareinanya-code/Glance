@@ -29,8 +29,8 @@ import '../../core/logger.dart';
 /// 自动翻面后停留多久（毫秒）。原来写死 8000，反馈说太快。
 const int kFlipDwell = 30000;
 
-/// 翻面动画时长。原来 600ms，跟着停留时长一起放慢，观感更"轻"。
-const Duration kFlipAnim = Duration(milliseconds: 900);
+/// 翻面动画时长。对称非线性 S 曲线下收至 720ms，前后半程旋转对称饱满。
+const Duration kFlipAnim = Duration(milliseconds: 720);
 
 class _Loc {
   _Loc(this.name, this.cityId, this.lat, this.lon);
@@ -96,13 +96,7 @@ class WeatherWidget extends BuiltinController {
   //
   // nodeColor 每次都要 substring 掉 '#'、按位数重组字符串、再 int.parse。
   // 下面这几个在文件里写死、每次 build 都要用到，做成 static final 解析一次。
-  static final _accent = nodeColor('#7CC7FF'); // 当前天气那行的小圆点
-  static final _chipBg = nodeColor('#FFFFFF12'); // 体感/湿度/风/UV 胶囊
-  static final _cellBg = nodeColor('#FFFFFF0A'); // 5 天预报的普通日
-  static final _todayBg = nodeColor('#FFFFFF1C'); // 5 天预报的今天
-  static final _todayLine = nodeColor('#FFFFFF2E'); // 今天那格的描边
   static final _errorDot = nodeColor('#FF9E7D'); // 失败态标题前的小圆点
-  static final _retryBg = nodeColor('#FFFFFF14'); // 重试按钮
 
   /// 颜色字符串 → Color 的按串缓存（图标色那一族每次 build 都要问好几遍：
   /// 当前图标、5 天预报、12 小时逐时）。键集只有十几个图标色加几种透明度后缀，
@@ -157,6 +151,7 @@ class WeatherWidget extends BuiltinController {
     _Loc loc,
     int rows,
     Color fg,
+    Color accent,
     Size size,
     bool animate,
     Map<String, Object?> settings,
@@ -169,19 +164,20 @@ class WeatherWidget extends BuiltinController {
   /// 缓存住之后只有**首次**（或数据、尺寸、设置真的变了）才重建；翻面时拿到
   /// 的是同一个 Widget 实例，`Element.updateChild` 会直接短路，整棵子树
   /// 连 build 都不进。
-  Widget _faceWidget(bool front, Color fg) {
+  Widget _faceWidget(bool front, Color fg, Color accent) {
     final key = (
       data: _data!,
       loc: _loc!,
       rows: ctx.grid.rows,
       fg: fg,
+      accent: accent,
       size: ctx.size,
       animate: ctx.animate,
       settings: ctx.settings,
     );
     if (_faceCacheKey != key) {
       _frontCache =
-          _buildFront(_data!, _loc!, key.rows, key.fg);
+          _buildFront(_data!, _loc!, key.rows, key.fg, key.accent);
       _backCache = _buildBack(_data!, key.rows, key.fg);
       _faceCacheKey = key;
     }
@@ -241,9 +237,9 @@ class WeatherWidget extends BuiltinController {
     );
   }
 
-  Widget _divider() => Container(
+  Widget _divider(Color fg) => Container(
         height: 1,
-        color: const Color(0x1AFFFFFF),
+        color: fg.withValues(alpha: 0.10),
         margin: const EdgeInsets.symmetric(vertical: 4),
       );
 
@@ -268,18 +264,20 @@ class WeatherWidget extends BuiltinController {
       double? opacity,
       int? weight,
       double? spacing,
+      double? height,
       bool mono = false}) {
     return TextStyle(
       fontSize: size,
       color: fg.withValues(alpha: opacity ?? 1.0),
       fontWeight: weight == null ? null : nodeWeight(weight),
       letterSpacing: spacing,
+      height: height,
       fontFeatures: mono ? const [FontFeature.tabularFigures()] : null,
     );
   }
 
   Widget _buildFront(
-      Map<String, Object?> data, _Loc loc, int rows, Color fg) {
+      Map<String, Object?> data, _Loc loc, int rows, Color fg, Color accent) {
     final cur = (data['current'] as Map?)?.cast<String, Object?>() ?? {};
     final fd = (data['forecastDaily'] as Map?)?.cast<String, Object?>() ?? {};
     final compact = rows <= 2;
@@ -306,7 +304,7 @@ class WeatherWidget extends BuiltinController {
                       width: 4,
                       height: 4,
                       decoration: BoxDecoration(
-                          color: _accent,
+                          color: accent,
                           borderRadius: BorderRadius.circular(2)),
                     ),
                     // 城市名可能比可用宽度长（"内蒙古自治区锡林郭勒盟"那种），
@@ -315,7 +313,7 @@ class WeatherWidget extends BuiltinController {
                       child: Text(loc.name,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: _ts(fg, size: 13, opacity: 0.55)),
+                          style: _ts(fg, size: 12.5, weight: 600, opacity: 0.62)),
                     ),
                   ], 6, horizontal: true),
                 ),
@@ -324,7 +322,11 @@ class WeatherWidget extends BuiltinController {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text('${_nest(cur, ['temperature', 'value']) ?? '--'}',
-                        style: _ts(fg, size: bigSize, weight: 300, mono: true)),
+                        style: _ts(fg,
+                            size: bigSize,
+                            weight: 300,
+                            height: 1.0,
+                            mono: true)),
                     Padding(
                       padding: const EdgeInsets.only(left: 2, top: 4),
                       child: Text('°',
@@ -332,7 +334,7 @@ class WeatherWidget extends BuiltinController {
                     ),
                   ],
                 ),
-              ], 3),
+              ], 4),
             ),
           ),
           const SizedBox(width: 8),
@@ -355,7 +357,8 @@ class WeatherWidget extends BuiltinController {
                       animate: ctx.animate),
                 ),
               ),
-              Text(_descOf(curCode), style: _ts(fg, size: 12, opacity: 0.65)),
+              Text(_descOf(curCode),
+                  style: _ts(fg, size: 12.5, weight: 500, opacity: 0.72)),
             ], 6),
           ),
         ],
@@ -389,7 +392,7 @@ class WeatherWidget extends BuiltinController {
               padding:
                   const EdgeInsets.symmetric(vertical: 3, horizontal: 8),
               decoration: BoxDecoration(
-                color: _chipBg,
+                color: fg.withValues(alpha: 0.075),
                 borderRadius: BorderRadius.circular(9),
               ),
               child: Row(
@@ -426,7 +429,9 @@ class WeatherWidget extends BuiltinController {
       const wk = ['日', '一', '二', '三', '四', '五', '六'];
       final label = i == 0 ? '今天' : '周${wk[d.weekday % 7]}';
       final cellKids = <Widget>[
-        Text(label, textAlign: TextAlign.center, style: _ts(fg, size: 11, opacity: 0.45)),
+        Text(label,
+            textAlign: TextAlign.center,
+            style: _ts(fg, size: 11, opacity: i == 0 ? 0.75 : 0.50)),
         NodeIcon(
             name: _iconOf(wcode),
             size: 15,
@@ -440,16 +445,18 @@ class WeatherWidget extends BuiltinController {
         if (!compact && lo != null) {
           cellKids.add(Text('${lo.round()}°',
               textAlign: TextAlign.center,
-              style: _ts(fg, size: 11, opacity: 0.4)));
+              style: _ts(fg, size: 11, opacity: 0.45)));
         }
       }
       days.add(Container(
         padding: EdgeInsets.symmetric(
             vertical: compact ? 2 : 6, horizontal: 2),
         decoration: BoxDecoration(
-          color: i == 0 ? _todayBg : _cellBg,
+          color: fg.withValues(alpha: i == 0 ? 0.11 : 0.045),
           borderRadius: BorderRadius.circular(10),
-          border: i == 0 ? Border.all(color: _todayLine) : null,
+          border: i == 0
+              ? Border.all(color: fg.withValues(alpha: 0.18))
+              : null,
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -458,7 +465,7 @@ class WeatherWidget extends BuiltinController {
       ));
     }
     if (days.isNotEmpty) {
-      kids.add(_divider());
+      kids.add(_divider(fg));
       kids.add(_grid(cols: 5, gap: 4, fill: false, kids: days));
     }
     // h + clip 兜底：钉死可用高度，不会顶穿卡片
@@ -511,7 +518,7 @@ class WeatherWidget extends BuiltinController {
           style: _ts(fg, size: 11, opacity: 0.45)));
       // 6 列：12 个小时格子排成 2 行 x 6 列
       kids.add(_grid(cols: 6, gap: 4, fill: false, kids: cols));
-      if (!compact) kids.add(_divider());
+      if (!compact) kids.add(_divider(fg));
     }
 
     // 环境指数：AQI 数值 + 一句话建议 + UV 等级
@@ -538,7 +545,7 @@ class WeatherWidget extends BuiltinController {
         env.add('UV $uv（$uvLabel）');
       }
       if (env.isNotEmpty) {
-        if (!compact) kids.add(_divider());
+        if (!compact) kids.add(_divider(fg));
         kids.add(Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
@@ -606,7 +613,7 @@ class WeatherWidget extends BuiltinController {
                 padding:
                     const EdgeInsets.symmetric(vertical: 5, horizontal: 12),
                 decoration: BoxDecoration(
-                  color: _retryBg,
+                  color: fg.withValues(alpha: 0.09),
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text('重试', style: _ts(fg, size: 11)),
@@ -618,9 +625,10 @@ class WeatherWidget extends BuiltinController {
       return;
     }
 
+    final accent = nodeColor(ctx.themeAccent ?? '#7CC7FF');
     Widget body(Color fg) {
-      final front = _faceWidget(true, fg);
-      final back = _faceWidget(false, fg);
+      final front = _faceWidget(true, fg, accent);
+      final back = _faceWidget(false, fg, accent);
       if (!ctx.animate) return front;
       // 翻面动画跟着停留时长一起放慢（kFlipAnim）：600ms 配上 8s 停留
       // 显得很急，900ms 配 30s 停留才像"翻页"而不是"闪一下"。
@@ -722,6 +730,9 @@ class WeatherWidget extends BuiltinController {
     }
     _draw();
   }
+
+  @override
+  void onThemeChange() => _draw();
 
   void _fail(String msg) {
     _status = 'error';

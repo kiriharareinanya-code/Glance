@@ -147,8 +147,8 @@ class _WindowButtonState extends State<WindowButton> {
         child: GestureDetector(
           onTap: widget.onTap,
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 120),
-            curve: Curves.easeOutCubic,
+            duration: const Duration(milliseconds: 140),
+            curve: const Cubic(0.05, 0.7, 0.1, 1.0),
             width: 44,
             height: 44,
             decoration: BoxDecoration(

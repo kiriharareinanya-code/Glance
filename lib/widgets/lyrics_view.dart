@@ -11,6 +11,23 @@ import '../lyrics/models/line_info.dart';
 import '../lyrics/models/lyrics_data.dart';
 import '../lyrics/models/lyrics_types.dart';
 
+final _inlineEnhancedTimeRe = RegExp(r'<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>');
+final _inlineBracketTimeRe = RegExp(r'\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]');
+final _inlineSyllableTagRe = RegExp(r'<\d+,\d+(?:,\d+)?>');
+final _multiSpaceLyricRe = RegExp(r' {2,}');
+
+/// 剥离歌词行中残留的增强型 LRC（`<00:24.140>`）、括号内嵌时间戳与数字逐字标签。
+String stripInlineLyricTimestamps(String raw) {
+  if (raw.isEmpty) return '';
+  if (!raw.contains('<') && !raw.contains('[')) return raw.trim();
+  return raw
+      .replaceAll(_inlineEnhancedTimeRe, '')
+      .replaceAll(_inlineBracketTimeRe, '')
+      .replaceAll(_inlineSyllableTagRe, '')
+      .replaceAll(_multiSpaceLyricRe, ' ')
+      .trim();
+}
+
 /// 渲染层的行模型。
 ///
 /// **逐字（卡拉OK擦除）已下线**：原先这里有 [LyricsSyllable] 音节列表和
@@ -66,10 +83,10 @@ class LyricsLine {
   static LyricsLine fromJson(Map<String, Object?> j) => LyricsLine(
         start: (j['t'] as num?)?.toInt() ?? 0,
         end: (j['e'] as num?)?.toInt() ?? 0,
-        text: '${j['s'] ?? ''}',
-        trans: '${j['tr'] ?? ''}',
-        roma: '${j['ro'] ?? ''}',
-        subText: '${j['sub'] ?? ''}',
+        text: stripInlineLyricTimestamps('${j['s'] ?? ''}'),
+        trans: stripInlineLyricTimestamps('${j['tr'] ?? ''}'),
+        roma: stripInlineLyricTimestamps('${j['ro'] ?? ''}'),
+        subText: stripInlineLyricTimestamps('${j['sub'] ?? ''}'),
         alignment: switch ('${j['al'] ?? ''}') {
           'left' => LyricsAlignment.left,
           'right' => LyricsAlignment.right,
@@ -214,20 +231,33 @@ class LyricsView {
 
       var trans = '';
       if (wantTranslation && mixin != null) {
-        trans = mixin.chineseTranslation ??
-            mixin.translations.values.firstWhere(
-              (v) => v.isNotEmpty,
-              orElse: () => '',
-            );
+        trans = stripInlineLyricTimestamps(
+          mixin.chineseTranslation ??
+              mixin.translations.values.firstWhere(
+                (v) => v.isNotEmpty,
+                orElse: () => '',
+              ),
+        );
+      }
+
+      final cleanedText = stripInlineLyricTimestamps(line.text);
+      final cleanedRoma =
+          wantTranslation ? stripInlineLyricTimestamps(mixin?.pronunciation ?? '') : '';
+      final cleanedSub = stripInlineLyricTimestamps(line.subLine?.text ?? '');
+      if (line.text.trim().isNotEmpty &&
+          cleanedText.isEmpty &&
+          trans.isEmpty &&
+          cleanedSub.isEmpty) {
+        continue;
       }
 
       out.add(LyricsLine(
         start: line.startTime ?? 0,
         end: line.endTime ?? 0,
-        text: line.text,
+        text: cleanedText,
         trans: trans,
-        roma: wantTranslation ? (mixin?.pronunciation ?? '') : '',
-        subText: line.subLine?.text ?? '',
+        roma: cleanedRoma,
+        subText: cleanedSub,
         alignment: line.lyricsAlignment,
       ));
     }
@@ -254,7 +284,12 @@ class LyricsView {
     return LyricsView(
       lines: [
         for (final l in lines)
-          LyricsLine(start: l.start, end: 0, text: l.text, trans: l.trans),
+          LyricsLine(
+            start: l.start,
+            end: 0,
+            text: stripInlineLyricTimestamps(l.text),
+            trans: stripInlineLyricTimestamps(l.trans),
+          ),
       ],
       type: LyricsTypes.lrc,
       syncTypes: SyncTypes.lineSynced,

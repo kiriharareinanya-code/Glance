@@ -35,7 +35,9 @@ class WidgetContext {
     required this.grid,
     required this.size,
     this.themeAccent,
-  });
+  }) {
+    NativeBridge.desktopVisible.addListener(_onDesktopVisibilityChanged);
+  }
 
   final Store store;
   final WidgetCard card;
@@ -61,12 +63,25 @@ class WidgetContext {
   bool animate = true;
 
   final Map<String, Timer> _timers = {};
+  final Map<String, void Function()> _repeatFns = {};
   int _timerSeq = 0;
   final List<void Function()> _cleanups = [];
 
   /// 在途网络请求的超时定时器（unmount 时统一取消）
   final Set<Timer> _netTimeouts = {};
   bool _alive = true;
+  bool _missedWhileHidden = false;
+
+  void _onDesktopVisibilityChanged() {
+    if (!_alive || !NativeBridge.desktopVisible.value) return;
+    if (!_missedWhileHidden) return;
+    _missedWhileHidden = false;
+    // 回到桌面瞬间立即补触发一次活跃周期回调，把时钟/歌词/性能等画面立刻拉齐到当前时刻
+    for (final fn in List<void Function()>.of(_repeatFns.values)) {
+      if (!_alive) break;
+      fn();
+    }
+  }
 
   /// 卡片销毁后，在途的异步回调（网络请求回来、定时器最后一跳）仍会调用
   /// renderWidget()——置 dead 后变成空操作，不会写已释放的 notifier。
@@ -79,13 +94,22 @@ class WidgetContext {
 
   String _setTimer(void Function() fn, int ms, bool repeat) {
     final id = 't${++_timerSeq}';
+    if (!_alive) return id;
     Log.d('widgets', '定时器+ $pluginId/$id ${ms}ms repeat=$repeat');
     if (repeat) {
-      _timers[id] = Timer.periodic(Duration(milliseconds: ms), (_) => fn());
+      _repeatFns[id] = fn;
+      _timers[id] = Timer.periodic(Duration(milliseconds: ms), (_) {
+        if (!_alive) return;
+        if (!NativeBridge.desktopVisible.value) {
+          _missedWhileHidden = true;
+          return;
+        }
+        fn();
+      });
     } else {
       _timers[id] = Timer(Duration(milliseconds: ms), () {
         _timers.remove(id);
-        fn();
+        if (_alive) fn();
       });
     }
     return id;
@@ -94,7 +118,10 @@ class WidgetContext {
   String interval(void Function() fn, int ms) => _setTimer(fn, ms, true);
   String timeout(void Function() fn, int ms) => _setTimer(fn, ms, false);
   void clearTimer(String id) {
-    if (_timers.remove(id) != null) {
+    _repeatFns.remove(id);
+    final timer = _timers.remove(id);
+    if (timer != null) {
+      timer.cancel();
       Log.d('widgets', '定时器- $pluginId/$id');
     }
   }
@@ -109,6 +136,8 @@ class WidgetContext {
     if (_disposed) return;
     _disposed = true;
     _alive = false;
+    NativeBridge.desktopVisible.removeListener(_onDesktopVisibilityChanged);
+    _repeatFns.clear();
     for (var i = _cleanups.length - 1; i >= 0; i--) {
       try {
         _cleanups[i]();
@@ -277,6 +306,7 @@ class WidgetContext {
   Future<Map<String, Object?>?> _fetch(
       String url, Map<String, Object?>? extraHeaders,
       {String method = 'GET', String? body}) async {
+    if (!_alive) return {'ok': false, 'error': '组件已卸载'};
     final uri = Uri.tryParse(url);
     if (uri == null || !(uri.scheme == 'http' || uri.scheme == 'https')) {
       return {'ok': false, 'error': '只允许 http/https'};
@@ -316,20 +346,19 @@ class WidgetContext {
       }
     });
     _netTimeouts.add(timeout);
-    final up = method.toUpperCase();
-    final future = up == 'POST'
-        ? _widgetHttp.post(uri,
-            headers: headers,
-            body: body == null ? null : utf8.encode(body))
-        : _widgetHttp.get(uri, headers: headers);
-    future.then((res) {
-      if (!completer.isCompleted) completer.complete(res);
-    }, onError: (Object e) {
-      if (!completer.isCompleted) completer.completeError(e);
-    });
     try {
+      final up = method.toUpperCase();
+      final future = up == 'POST'
+          ? _widgetHttp.post(uri,
+              headers: headers,
+              body: body == null ? null : utf8.encode(body))
+          : _widgetHttp.get(uri, headers: headers);
+      future.then((res) {
+        if (!completer.isCompleted) completer.complete(res);
+      }, onError: (Object e) {
+        if (!completer.isCompleted) completer.completeError(e);
+      });
       final res = await completer.future;
-      timeout.cancel();
       sw.stop();
       if (res.statusCode < 200 || res.statusCode >= 300) {
         Log.w('widgets',
@@ -352,11 +381,11 @@ class WidgetContext {
         'status': res.statusCode,
       };
     } catch (e) {
-      timeout.cancel();
       sw.stop();
       Log.w('widgets', '$pluginId 请求失败 $target（${sw.elapsedMilliseconds}ms）: $e');
       return {'ok': false, 'error': '请求失败：${uri.host}'};
     } finally {
+      timeout.cancel();
       _netTimeouts.remove(timeout);
     }
   }

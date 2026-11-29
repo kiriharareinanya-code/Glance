@@ -6,6 +6,7 @@
 #include "flutter_window.h"
 #include "smtc.h"
 #include "splash_window.h"
+#include "tile_window.h"
 #include "utils.h"
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
@@ -62,6 +63,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   for (const auto& a : args_copy) {
     if (a == "--raise") raise = true;
   }
+  TileWindow::SetTopmostMode(raise);
 
   FlutterWindow window(project);
   if (!window.CreateOverlay(L"Glance 一瞥", vx, vy, vw, vh, /*topmost=*/raise)) {
