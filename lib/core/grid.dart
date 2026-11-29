@@ -7,8 +7,8 @@
 /// 本文件从 Electron 版 src/shared/grid.mjs 1:1 移植，行为保持一致。
 library;
 
-const int kDefaultCell = 112;
-const int kDefaultGap = 12;
+const int kDefaultCell = 84;
+const int kDefaultGap = 4;
 const int kMaxUnits = 8;
 
 final RegExp _sizeRe = RegExp(r'^(\d+)x(\d+)$', caseSensitive: false);

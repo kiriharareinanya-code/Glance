@@ -49,7 +49,7 @@ const List<BuiltinSpec> kBuiltinSpecs = [
     sizes: ['2x2', '3x2', '3x3', '4x2'],
     defaultSize: '2x2',
     settings: [
-      {'key': 'seconds', 'type': 'boolean', 'label': '显示秒', 'default': false},
+      {'key': 'seconds', 'type': 'boolean', 'label': '显示秒', 'default': true},
       {'key': 'hour24', 'type': 'boolean', 'label': '24 小时制', 'default': true},
     ],
   ),
@@ -106,7 +106,7 @@ const List<BuiltinSpec> kBuiltinSpecs = [
     description: '月历视图，支持农历、节气与节假日',
     icon: 'calendar',
     sizes: ['3x3', '4x3', '4x4', '5x4', '5x5'],
-    defaultSize: '4x4',
+    defaultSize: '3x3',
     settings: [
       {'key': 'lunar', 'type': 'boolean', 'label': '显示农历', 'default': true},
       {
@@ -147,21 +147,21 @@ const List<BuiltinSpec> kBuiltinSpecs = [
         'type': 'boolean',
         'label': '显示翻译',
         'desc': '在歌词支持译文时显示所有语种的中文翻译',
-        'default': false
+        'default': true
       },
       {
         'key': 'transEn',
         'type': 'boolean',
         'label': '英文翻译',
         'desc': '英文歌词在当前行下方显示中文译文',
-        'default': false
+        'default': true
       },
       {
         'key': 'transJa',
         'type': 'boolean',
         'label': '日文翻译',
         'desc': '日文歌词在当前行下方显示中文译文',
-        'default': false
+        'default': true
       },
       {
         'key': 'romaji',
@@ -186,7 +186,7 @@ const List<BuiltinSpec> kBuiltinSpecs = [
     description: '实时监视 CPU、内存、GPU、磁盘占用与网络速率',
     icon: 'speed',
     sizes: ['2x2', '3x2', '4x2', '3x3'],
-    defaultSize: '3x2',
+    defaultSize: '2x2',
     settings: [
       {
         'key': 'net',
@@ -204,7 +204,7 @@ const List<BuiltinSpec> kBuiltinSpecs = [
     description: '重要日子倒计时与纪念日正计时，支持每年重复',
     icon: 'event',
     sizes: ['2x2', '3x2', '4x2', '3x3'],
-    defaultSize: '2x2',
+    defaultSize: '3x2',
     settings: [
       {'key': 'title', 'type': 'text', 'label': '事件名称', 'default': '新年'},
       {
@@ -240,7 +240,7 @@ const List<BuiltinSpec> kBuiltinSpecs = [
     description: '专注与休息循环计时，记录每日完成番茄数',
     icon: 'timer',
     sizes: ['2x2', '3x2', '4x2', '3x3'],
-    defaultSize: '3x2',
+    defaultSize: '2x2',
     settings: [
       {
         'key': 'focusMin',
