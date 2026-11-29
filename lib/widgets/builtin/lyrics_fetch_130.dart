@@ -62,8 +62,15 @@ class LyricsFetcher130 {
   /// 宿主上下文：提供 httpGetJSON。
   final WidgetContext ctx;
 
-  /// 组件设置（用到 `credits` / `trans` / `source`）。
+  /// 组件设置（用到 `credits` / `trans` / `transEn` / `transJa` / `romaji` / `source`）。
   final Map<String, Object?> settings;
+
+  bool get _wantTranslation =>
+      settings['trans'] == true ||
+      settings['transEn'] == true ||
+      settings['transJa'] == true;
+
+  bool get _wantRomaji => settings['romaji'] == true;
 
   /// 取词主入口（返回统一的渲染模型）。返回 null 表示各源都没匹配上。
   Future<LyricsView?> fetchView(String title, String artist, int durMs) =>
@@ -141,7 +148,8 @@ class LyricsFetcher130 {
     final view = LyricsView.fromData(
       data,
       sourceName: sourceName,
-      wantTranslation: settings['trans'] == true,
+      wantTranslation: _wantTranslation,
+      wantRomaji: _wantRomaji,
     );
     return view.isEmpty ? null : view;
   }
@@ -185,7 +193,7 @@ class LyricsFetcher130 {
   ) async {
     final lu =
         'https://music.163.com/api/song/lyric'
-        '?id=${song['id']}&lv=1&kv=1&tv=-1';
+        '?id=${song['id']}&lv=1&kv=1&tv=-1&rv=-1';
     final r = await ctx.httpGetJSON(lu, headers: _neHeaders);
     if (_cancelled || r['ok'] != true) return null;
     final payload = r['data'];
@@ -194,12 +202,20 @@ class LyricsFetcher130 {
     final mainLines = Lrc.parse('${lrcMap['lyric'] ?? ''}');
     if (mainLines.isEmpty) return null;
 
-    final wantTrans = settings['trans'] == true;
+    final wantTrans = _wantTranslation;
+    final wantRoma = _wantRomaji;
     final transMap = <int, String>{};
     if (wantTrans && payload['tlyric'] is Map) {
       final tl = payload['tlyric'] as Map;
       for (final t in Lrc.parse('${tl['lyric'] ?? ''}')) {
         transMap[t.t] = t.s;
+      }
+    }
+    final romaMap = <int, String>{};
+    if (wantRoma && payload['romalrc'] is Map) {
+      final rl = payload['romalrc'] as Map;
+      for (final rm in Lrc.parse('${rl['lyric'] ?? ''}')) {
+        romaMap[rm.t] = rm.s;
       }
     }
 
@@ -213,6 +229,12 @@ class LyricsFetcher130 {
             final tr = transMap[l.t];
             if (tr != null && tr.isNotEmpty && tr != l.s) {
               item.chineseTranslation = tr;
+            }
+          }
+          if (wantRoma) {
+            final rm = romaMap[l.t];
+            if (rm != null && rm.isNotEmpty && rm != l.s) {
+              item.pronunciation = rm;
             }
           }
           return item;

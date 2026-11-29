@@ -30,7 +30,7 @@ import '../images.dart' show WidgetImages;
 import '../kit.dart'
     show PluginSlider, TapFeedback, iconDataFor, nodeColor, nodeGlow;
 import '../lyrics_bridge.dart' show installLyricsHost;
-import '../lyrics_view.dart' show LyricsLine, LyricsView;
+import '../lyrics_view.dart' show LyricsLanguage, LyricsLine, LyricsView;
 import '../morph_icons.dart' show MorphableIcon;
 import '../node_anim.dart'
     show NodeAnimatedColor, kNodeAnimCurve, kNodeAnimDuration;
@@ -102,6 +102,7 @@ class _LyricsSnap {
     required this.singingIdx,
     required this.browseOffset,
     required this.showTrans,
+    required this.showRomaji,
     required this.accent,
     required this.windowRevision,
   });
@@ -111,6 +112,7 @@ class _LyricsSnap {
   final int singingIdx;
   final int browseOffset;
   final bool showTrans;
+  final bool showRomaji;
   final String accent;
   final int windowRevision;
 
@@ -122,6 +124,7 @@ class _LyricsSnap {
       other.singingIdx == singingIdx &&
       other.browseOffset == browseOffset &&
       other.showTrans == showTrans &&
+      other.showRomaji == showRomaji &&
       other.accent == accent &&
       other.windowRevision == windowRevision;
 
@@ -132,6 +135,7 @@ class _LyricsSnap {
         singingIdx,
         browseOffset,
         showTrans,
+        showRomaji,
         accent,
         windowRevision,
       );
@@ -173,14 +177,32 @@ class LyricsWidget extends BuiltinController {
   /// 单行高度（无译文时用）
   late int _lineSingle;
 
-  /// 双语高度（正文 + 译文叠两行）
+  /// 双语高度（正文 + 译文或罗马音叠两行）
   late int _lineBilingual;
 
-  /// 这首歌是否存在译文（渲染模型里任一行有译文即算）。
-  bool get _songHasTrans =>
-      _settings['trans'] == true && (_view?.hasTranslation ?? false);
+  /// 三行高度（正文 + 罗马音 + 译文）
+  late int _lineTrilingual;
 
-  /// 当前行是否有译文（用于调试断言）。
+  bool get _romajiEnabled => _settings['romaji'] == true;
+
+  bool get _transAllowedForView {
+    if (_settings['trans'] == true) return true;
+    final lang = _view?.language ?? LyricsLanguage.unknown;
+    if (_settings['transEn'] == true && lang == LyricsLanguage.english) {
+      return true;
+    }
+    if (_settings['transJa'] == true && lang == LyricsLanguage.japanese) {
+      return true;
+    }
+    return false;
+  }
+
+  /// 这首歌是否存在可见译文或罗马音。
+  bool get _songHasTrans =>
+      (_transAllowedForView && (_view?.hasTranslation ?? false)) ||
+      (_romajiEnabled && (_view?.hasRomaji ?? false));
+
+  /// 当前行是否有译文或罗马音（用于调试断言）。
   bool _hasTrans = false;
 
   static const _ctrlSide = 26;
@@ -229,6 +251,7 @@ class LyricsWidget extends BuiltinController {
     singingIdx: -1,
     browseOffset: 0,
     showTrans: false,
+    showRomaji: false,
     accent: '#7CC7FF',
     windowRevision: 0,
   ));
@@ -489,7 +512,8 @@ class LyricsWidget extends BuiltinController {
       lyricState: _lyricState,
       singingIdx: curIdx,
       browseOffset: _browseOffset,
-      showTrans: _settings['trans'] == true,
+      showTrans: _transAllowedForView,
+      showRomaji: _romajiEnabled,
       accent: _accent,
       windowRevision: _windowRevision,
     );
@@ -541,20 +565,30 @@ class LyricsWidget extends BuiltinController {
 
   void _syncLineHeights(int idx) {
     final lines = _lines;
-    _hasTrans = _settings['trans'] == true &&
-        idx >= 0 &&
-        idx < lines.length &&
-        lines[idx].trans.isNotEmpty;
-    _lineContext = _songHasTrans ? _lineBilingual : _lineSingle;
+    final showTrans = _transAllowedForView;
+    final showRoma = _romajiEnabled;
+    final hasTransLine =
+        showTrans && idx >= 0 && idx < lines.length && lines[idx].trans.isNotEmpty;
+    final hasRomaLine =
+        showRoma && idx >= 0 && idx < lines.length && lines[idx].roma.isNotEmpty;
+    _hasTrans = hasTransLine || hasRomaLine;
+    final bothSong = showTrans &&
+        (_view?.hasTranslation ?? false) &&
+        showRoma &&
+        (_view?.hasRomaji ?? false);
+    _lineContext = bothSong
+        ? _lineTrilingual
+        : (_songHasTrans ? _lineBilingual : _lineSingle);
   }
 
   int _heightOf(int i, int singing) {
-    if (_settings['trans'] != true) return _lineSingle;
     final lines = _lines;
-    if (i < 0 || i >= lines.length) return _lineSingle;
-    return (i == singing && lines[i].trans.isNotEmpty)
-        ? _lineBilingual
-        : _lineSingle;
+    if (i < 0 || i >= lines.length || i != singing) return _lineSingle;
+    final hasT = _transAllowedForView && lines[i].trans.isNotEmpty;
+    final hasR = _romajiEnabled && lines[i].roma.isNotEmpty;
+    if (hasT && hasR) return _lineTrilingual;
+    if (hasT || hasR) return _lineBilingual;
+    return _lineSingle;
   }
 
   double _rowTop(int i, int singing) {
@@ -675,6 +709,7 @@ class LyricsWidget extends BuiltinController {
   String? _styleAccent;
   List<TextStyle> _rowStyles = const [];
   TextStyle _transStyle = const TextStyle();
+  TextStyle _romaStyle = const TextStyle();
 
   void _ensureRowStyles(Color fg, String accent) {
     if (fg == _styleFg &&
@@ -710,6 +745,7 @@ class LyricsWidget extends BuiltinController {
       s(_lyricSize, FontWeight.w400, 0.24, const []), // 5 更远
     ];
     _transStyle = s(_lyricSize - 3, null, 0.72, glow6);
+    _romaStyle = s(_lyricSize - 3.5, null, 0.62, glow6);
   }
 
   Widget _buildLyricsArea(_LyricsSnap snap, Color fg) {
@@ -749,21 +785,34 @@ class LyricsWidget extends BuiltinController {
         overflow: TextOverflow.ellipsis,
         style: style,
       );
+      final showR = snap.showRomaji && isSinging && line.roma.isNotEmpty;
+      final showT = snap.showTrans && isSinging && line.trans.isNotEmpty;
       final Widget cell;
-      if (snap.showTrans && isSinging && line.trans.isNotEmpty) {
+      if (showR || showT) {
         cell = Column(
           mainAxisSize: MainAxisSize.min,
           mainAxisAlignment: MainAxisAlignment.center,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             body,
-            const SizedBox(height: 1),
-            Text(
-              line.trans,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: _transStyle,
-            ),
+            if (showR) ...[
+              const SizedBox(height: 1),
+              Text(
+                line.roma,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: _romaStyle,
+              ),
+            ],
+            if (showT) ...[
+              const SizedBox(height: 1),
+              Text(
+                line.trans,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: _transStyle,
+              ),
+            ],
           ],
         );
       } else {
@@ -1164,13 +1213,14 @@ class LyricsWidget extends BuiltinController {
     final lyricSize = _h >= 380 ? 15.5 : (_h >= 260 ? 14.0 : 13.0);
     _lyricSize = lyricSize;
     final lineMetrics = {
-      13.0: (21, 37),
-      14.0: (23, 41),
-      15.5: (25, 45),
+      13.0: (21, 37, 52),
+      14.0: (23, 41, 57),
+      15.5: (25, 45, 63),
     };
-    final metrics = lineMetrics[lyricSize] ?? (21, 37);
+    final metrics = lineMetrics[lyricSize] ?? (21, 37, 52);
     _lineSingle = metrics.$1 + 10;
     _lineBilingual = metrics.$2 + 10;
+    _lineTrilingual = metrics.$3 + 10;
     _lineContext = _lineSingle;
   }
 
@@ -1195,6 +1245,9 @@ class LyricsWidget extends BuiltinController {
     final next = Map<String, Object?>.from(ctx.settings);
     final changed = _settings['source'] != next['source'] ||
         _settings['trans'] != next['trans'] ||
+        _settings['transEn'] != next['transEn'] ||
+        _settings['transJa'] != next['transJa'] ||
+        _settings['romaji'] != next['romaji'] ||
         _settings['credits'] != next['credits'];
     _settings = next;
     if (!changed) return;

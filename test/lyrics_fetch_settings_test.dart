@@ -713,4 +713,230 @@ void main() {
       expect(widget.debugView?.lines.first.text, 'qq-1');
     });
   });
+
+  group('English/Japanese translation & romaji switches', () {
+    test('detectLyricsLanguage distinguishes english, japanese, other, unknown', () {
+      expect(
+        detectLyricsLanguage([
+          LyricsLine(start: 1000, end: 2000, text: 'Let me paint the view'),
+          LyricsLine(start: 2000, end: 3000, text: 'Colour a town with my light'),
+        ]),
+        LyricsLanguage.english,
+      );
+      expect(
+        detectLyricsLanguage([
+          LyricsLine(start: 1000, end: 2000, text: '君の知らない物語'),
+          LyricsLine(start: 2000, end: 3000, text: '夜空を見上げて'),
+        ]),
+        LyricsLanguage.japanese,
+      );
+      expect(
+        detectLyricsLanguage([
+          LyricsLine(start: 1000, end: 2000, text: '夜曲一响起就想起你'),
+        ]),
+        LyricsLanguage.other,
+      );
+      expect(
+        detectLyricsLanguage([
+          LyricsLine(start: 1000, end: 2000, text: '♪ · ·'),
+        ]),
+        LyricsLanguage.unknown,
+      );
+    });
+
+    test('LyricsView.fromData gates translation and romaji independently', () {
+      final data = LyricsData()
+        ..file = (FileInfo()
+          ..type = LyricsTypes.lrc
+          ..syncTypes = SyncTypes.lineSynced)
+        ..lines = [
+          FullTextLineInfo()
+            ..text = '夜空を見上げて'
+            ..startTime = 1000
+            ..chineseTranslation = '仰望夜空'
+            ..pronunciation = 'yo zo ra wo mi a ge te',
+        ];
+
+      final romajiOnly = LyricsView.fromData(
+        data,
+        wantTranslation: false,
+        wantRomaji: true,
+      );
+      expect(romajiOnly.language, LyricsLanguage.japanese);
+      expect(romajiOnly.hasTranslation, isFalse);
+      expect(romajiOnly.hasRomaji, isTrue);
+      expect(romajiOnly.lines.first.trans, isEmpty);
+      expect(romajiOnly.lines.first.roma, 'yo zo ra wo mi a ge te');
+
+      final transOnly = LyricsView.fromData(
+        data,
+        wantTranslation: true,
+        wantRomaji: false,
+      );
+      expect(transOnly.hasTranslation, isTrue);
+      expect(transOnly.hasRomaji, isFalse);
+      expect(transOnly.lines.first.trans, '仰望夜空');
+      expect(transOnly.lines.first.roma, isEmpty);
+    });
+
+    test('NetEase fetcher parses romalrc independently with romaji setting', () async {
+      final ctx = _Context();
+      addTearDown(ctx.unmount);
+
+      ctx.onHttpGetJson = (uri, _) async {
+        if (uri.path == '/api/song/lyric') {
+          expect(uri.queryParameters['rv'], '-1');
+          return {
+            'ok': true,
+            'data': {
+              'lrc': {'lyric': '[00:01.00]夜空を見上げて\n[00:04.00]星が降る'},
+              'tlyric': {'lyric': '[00:01.00]仰望夜空\n[00:04.00]繁星落下'},
+              'romalrc': {
+                'lyric': '[00:01.00]yo zo ra wo mi a ge te\n[00:04.00]ho shi ga fu ru',
+              },
+            },
+          };
+        }
+        return {'ok': false};
+      };
+
+      final fetcher = LyricsFetcher130(
+        ctx,
+        {'source': 'netease', 'trans': false, 'transJa': false, 'romaji': true},
+        searchNetease: (_) async => [
+          {
+            'id': 42,
+            'name': 'Song',
+            'artists': [
+              {'name': 'Artist'},
+            ],
+            'duration': 180000,
+          },
+        ],
+      );
+
+      final view = await fetcher.fetchView('Song', 'Artist', 180000);
+      expect(view, isNotNull);
+      expect(view!.language, LyricsLanguage.japanese);
+      expect(view.hasTranslation, isFalse);
+      expect(view.hasRomaji, isTrue);
+      expect(view.lines.first.roma, 'yo zo ra wo mi a ge te');
+      expect(view.lines.first.trans, isEmpty);
+    });
+
+    test('LyricsWidget transEn / transJa / romaji gate visibility by detected language', () async {
+      final ctx = _Context(
+        settings: {
+          'source': 'netease',
+          'trans': false,
+          'transEn': false,
+          'transJa': false,
+          'romaji': true,
+          'credits': false,
+        },
+      );
+      addTearDown(ctx.unmount);
+
+      final widget = LyricsWidget(ctx);
+      widget.debugSetMedia(title: 'Song', artist: 'Artist', durationMs: 180000);
+
+      final jaView = LyricsView(
+        lines: [
+          LyricsLine(
+            start: 1000,
+            end: 3000,
+            text: '夜空を見上げて',
+            trans: '仰望夜空',
+            roma: 'yo zo ra wo mi a ge te',
+          ),
+        ],
+        type: LyricsTypes.lrc,
+        syncTypes: SyncTypes.lineSynced,
+        sourceName: 'Netease',
+      );
+      final enView = LyricsView(
+        lines: [
+          LyricsLine(
+            start: 1000,
+            end: 3000,
+            text: 'Let me paint the view tonight',
+            trans: '让我描绘今夜风景',
+          ),
+        ],
+        type: LyricsTypes.lrc,
+        syncTypes: SyncTypes.lineSynced,
+        sourceName: 'Netease',
+      );
+
+      var currentView = jaView;
+      var reFetchCount = 0;
+      widget.debugFetcher = (_, _, _, _) async {
+        reFetchCount++;
+        return currentView;
+      };
+
+      // Fetch jaView with transJa: false & romaji: true -> romaji enabled, trans gated off.
+      ctx.settings = {
+        'source': 'netease',
+        'trans': false,
+        'transEn': false,
+        'transJa': false,
+        'romaji': true,
+        'credits': false,
+      };
+      // Already same settings, force initial load via transEn toggle:
+      ctx.settings = {
+        'source': 'netease',
+        'trans': false,
+        'transEn': true,
+        'transJa': false,
+        'romaji': true,
+        'credits': false,
+      };
+      await widget.debugOnSettingsChangedForTest();
+      expect(reFetchCount, 1);
+      expect(widget.debugSongHasTrans, isTrue);
+
+      // Flipping romaji -> false leaves only transEn active; jaView no longer has visible romaji or ja trans.
+      ctx.settings = {
+        'source': 'netease',
+        'trans': false,
+        'transEn': true,
+        'transJa': false,
+        'romaji': false,
+        'credits': false,
+      };
+      await widget.debugOnSettingsChangedForTest();
+      expect(reFetchCount, 2);
+      expect(widget.debugSongHasTrans, isFalse);
+
+      // With transEn: true and English lyrics -> English translation is visible.
+      currentView = enView;
+      ctx.settings = {
+        'source': 'qq',
+        'trans': false,
+        'transEn': true,
+        'transJa': false,
+        'romaji': false,
+        'credits': false,
+      };
+      await widget.debugOnSettingsChangedForTest();
+      expect(reFetchCount, 3);
+      expect(widget.debugSongHasTrans, isTrue);
+
+      // Flipping back to jaView with transJa: true -> Japanese translation is visible.
+      currentView = jaView;
+      ctx.settings = {
+        'source': 'qq',
+        'trans': false,
+        'transEn': true,
+        'transJa': true,
+        'romaji': false,
+        'credits': false,
+      };
+      await widget.debugOnSettingsChangedForTest();
+      expect(reFetchCount, 4);
+      expect(widget.debugSongHasTrans, isTrue);
+    });
+  });
 }

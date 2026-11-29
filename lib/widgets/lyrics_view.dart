@@ -95,6 +95,44 @@ class LyricsLine {
       );
 }
 
+/// 歌词正文语种粗识别（用于在前端区分英文/日文译文开关）。
+enum LyricsLanguage { unknown, english, japanese, other }
+
+/// 根据行文本的字符分布统计语种：优先识别日文假名，其次识别英文拉丁字母。
+LyricsLanguage detectLyricsLanguage(List<LyricsLine> lines) {
+  var kana = 0;
+  var latin = 0;
+  var cjk = 0;
+  var hangul = 0;
+  for (final l in lines) {
+    final s = l.text;
+    for (var i = 0; i < s.length; i++) {
+      final c = s.codeUnitAt(i);
+      if ((c >= 0x3040 && c <= 0x309F) ||
+          (c >= 0x30A0 && c <= 0x30FF) ||
+          (c >= 0xFF66 && c <= 0xFF9D)) {
+        kana++;
+      } else if ((c >= 0x0041 && c <= 0x005A) || (c >= 0x0061 && c <= 0x007A)) {
+        latin++;
+      } else if (c >= 0x4E00 && c <= 0x9FFF) {
+        cjk++;
+      } else if ((c >= 0xAC00 && c <= 0xD7AF) || (c >= 0x1100 && c <= 0x11FF)) {
+        hangul++;
+      }
+    }
+  }
+  if (kana >= 3 || (kana > 0 && kana >= latin * 0.08)) {
+    return LyricsLanguage.japanese;
+  }
+  if (latin >= 10 && latin >= (cjk + hangul) * 2) {
+    return LyricsLanguage.english;
+  }
+  if (kana + latin + cjk + hangul > 0) {
+    return LyricsLanguage.other;
+  }
+  return LyricsLanguage.unknown;
+}
+
 class LyricsView {
   LyricsView({
     required this.lines,
@@ -102,7 +140,9 @@ class LyricsView {
     required this.syncTypes,
     this.sourceName = '',
     this.rawType = LyricsRawTypes.unknown,
-  }) : hasTranslation = lines.any((l) => l.trans.isNotEmpty);
+  })  : hasTranslation = lines.any((l) => l.trans.isNotEmpty),
+        hasRomaji = lines.any((l) => l.roma.isNotEmpty),
+        language = detectLyricsLanguage(lines);
 
   final List<LyricsLine> lines;
 
@@ -112,6 +152,12 @@ class LyricsView {
   /// 原来是每次读都现扫一遍的 O(n) getter，而它挂在歌词卡的 build 路径上
   /// （见 LyricsWidget 的 `_songHasTrans`）——一行几百的歌词每帧白扫几百次。
   final bool hasTranslation;
+
+  /// 这份歌词里有没有任何一行带罗马音。
+  final bool hasRomaji;
+
+  /// 正文识别到的主要语种。
+  final LyricsLanguage language;
 
   final LyricsTypes type;
 
@@ -224,6 +270,7 @@ class LyricsView {
     LyricsData data, {
     String sourceName = '',
     bool wantTranslation = true,
+    bool wantRomaji = true,
   }) {
     final out = <LyricsLine>[];
     for (final line in data.lines ?? const <LineInfo>[]) {
@@ -242,11 +289,12 @@ class LyricsView {
 
       final cleanedText = stripInlineLyricTimestamps(line.text);
       final cleanedRoma =
-          wantTranslation ? stripInlineLyricTimestamps(mixin?.pronunciation ?? '') : '';
+          wantRomaji ? stripInlineLyricTimestamps(mixin?.pronunciation ?? '') : '';
       final cleanedSub = stripInlineLyricTimestamps(line.subLine?.text ?? '');
       if (line.text.trim().isNotEmpty &&
           cleanedText.isEmpty &&
           trans.isEmpty &&
+          cleanedRoma.isEmpty &&
           cleanedSub.isEmpty) {
         continue;
       }

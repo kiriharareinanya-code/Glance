@@ -134,14 +134,12 @@ void main() {
   float sheenDot = smoothstep(0.73, 0.94, dot(fluidNormal, studioLight));
   float fluidSheen = sheenDot * sheenDot * mix(0.11, 0.07, uBright) * interiorMask;
 
-  // 克制柔和的菲涅尔玻璃倒角高光与亮边
+  // 克制柔和的菲涅尔玻璃倒角柔光（外缘 1px 立体描边统一交由卡片云母边框层绘制）
   vec2 lightDir = normalize(vec2(-0.62, -0.78));
   float rimLight = clamp(dot(n, -lightDir) * 0.5 + 0.5, 0.0, 1.0);
   float counterLight = clamp(dot(n, lightDir) * 0.5 + 0.5, 0.0, 1.0);
   float fresnel = pow(1.0 - depth, 3.8);
-  float rimEdge = smoothstep(1.4, 0.2, -d);
-  float specular = (0.24 * rimLight + 0.10 * counterLight) * fresnel +
-                   (0.34 * rimLight + 0.14 * counterLight) * rimEdge;
+  float specular = (0.22 * rimLight + 0.08 * counterLight) * fresnel;
 
   vec3 specColor = mix(vec3(1.0), uTint.rgb, 0.08);
   vec3 finalRgb = tinted +

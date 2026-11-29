@@ -146,7 +146,28 @@ const List<BuiltinSpec> kBuiltinSpecs = [
         'key': 'trans',
         'type': 'boolean',
         'label': '显示翻译',
-        'desc': '在歌词支持译文时于当前行下方显示中文翻译',
+        'desc': '在歌词支持译文时显示所有语种的中文翻译',
+        'default': false
+      },
+      {
+        'key': 'transEn',
+        'type': 'boolean',
+        'label': '英文翻译',
+        'desc': '英文歌词在当前行下方显示中文译文',
+        'default': false
+      },
+      {
+        'key': 'transJa',
+        'type': 'boolean',
+        'label': '日文翻译',
+        'desc': '日文歌词在当前行下方显示中文译文',
+        'default': false
+      },
+      {
+        'key': 'romaji',
+        'type': 'boolean',
+        'label': '罗马音',
+        'desc': '在歌词支持罗马音时于当前行下方显示注音',
         'default': false
       },
       {

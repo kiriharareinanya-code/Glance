@@ -188,7 +188,7 @@ class CardView extends StatelessWidget {
     return (bright: blended > 0.5, mean: bgL);
   }
 
-  /// 卡片外缘使用内缩 1px 的抗锯齿莫奈细边框（见 [_MonetBorderPainter]）。
+  /// 卡片外缘使用 Windows 11 云母双层立体圆角边框（见 [_MicaBorderPainter]）。
 
   /// 卡片内容的默认前景色。
   ///
@@ -304,7 +304,6 @@ class CardView extends StatelessWidget {
         final bright = visuals.bright;
         final fill = visuals.fill;
         final foreground = visuals.fg;
-        final borderColor = visuals.border;
         final isLiquid = bgFile == null && settings.material == 'liquid';
         final dpr = MediaQuery.devicePixelRatioOf(context);
         final cw = (width * dpr).round().clamp(1, 4096);
@@ -425,18 +424,17 @@ class CardView extends StatelessWidget {
                       ],
                     ),
                   ),
-                  // 内缩 1px 抗锯齿圆角细边框（液态玻璃自带菲涅尔高光倒角，不重复画平边框）
-                  if (!isLiquid)
-                    Positioned.fill(
-                      child: IgnorePointer(
-                        child: CustomPaint(
-                          painter: _MonetBorderPainter(
-                            radius: settings.cardRadius,
-                            color: borderColor,
-                          ),
+                  // Windows 11 云母双层立体边框：1px SurfaceStrokeColorDefault 外描边 + 1px 顶部微亮渐变内高光
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: CustomPaint(
+                        painter: _MicaBorderPainter(
+                          radius: settings.cardRadius,
+                          bright: bright,
                         ),
                       ),
                     ),
+                  ),
                 ],
               ),
               // 编辑模式的边框提示。不做抖动动画——那属于"特效"。
@@ -462,32 +460,65 @@ class CardView extends StatelessWidget {
   }
 }
 
-/// 内缩 1px 的抗锯齿莫奈圆角细边框。
-class _MonetBorderPainter extends CustomPainter {
-  const _MonetBorderPainter({
+/// Windows 11 云母（Mica）双层立体圆角边框：
+/// - 外层 1px 中性半透明描边（对齐 Fluent 2 `SurfaceStrokeColorDefault`）
+/// - 内层 1px 顶部微亮渐变高光（对齐 `ControlElevationBorderBrush` 立体倒角）
+class _MicaBorderPainter extends CustomPainter {
+  const _MicaBorderPainter({
     required this.radius,
-    required this.color,
+    required this.bright,
   });
 
   final double radius;
-  final Color color;
+  final bool bright;
 
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
-    final r = math.max(0.0, radius - 1.0);
+
+    final outerRect = rect.deflate(0.5);
+    final outerR = math.max(0.0, radius - 0.5);
     canvas.drawRRect(
-      RRect.fromRectAndRadius(rect.deflate(1.0), Radius.circular(r)),
+      RRect.fromRectAndRadius(outerRect, Radius.circular(outerR)),
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.0
-        ..color = color,
+        ..color =
+            bright ? const Color(0x28000000) : const Color(0x66757575),
+    );
+
+    final innerRect = rect.deflate(1.5);
+    final innerR = math.max(0.0, radius - 1.5);
+    final innerColors = bright
+        ? const [
+            Color(0xB8FFFFFF),
+            Color(0x52FFFFFF),
+            Color(0x24FFFFFF),
+            Color(0x14FFFFFF),
+          ]
+        : const [
+            Color(0x29FFFFFF),
+            Color(0x14FFFFFF),
+            Color(0x0AFFFFFF),
+            Color(0x06FFFFFF),
+          ];
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(innerRect, Radius.circular(innerR)),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          stops: const [0.0, 0.20, 0.85, 1.0],
+          colors: innerColors,
+        ).createShader(innerRect),
     );
   }
 
   @override
-  bool shouldRepaint(_MonetBorderPainter old) =>
-      old.radius != radius || old.color != color;
+  bool shouldRepaint(_MicaBorderPainter old) =>
+      old.radius != radius || old.bright != bright;
 }
 
 /// 毛玻璃底：只取壁纸里属于这张卡片的那一块。
